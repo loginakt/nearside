@@ -24,7 +24,7 @@ struct PairView: View {
                         .font(.system(size: 64, weight: .bold, design: .rounded)).monospacedDigit().tracking(8)
                         .foregroundStyle(Theme.accent)
                         .accessibilityIdentifier("pin")
-                    Text("Open the streaming software's page on the PC and look for PIN pairing. This keeps anyone else on the network from pretending to be your PC.")
+                    Text("Open the streaming software's page on the PC and look for PIN pairing. Do this on a network you trust, such as at home. From then on, this phone only talks to this exact PC.")
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     ProgressView()
                 } else {

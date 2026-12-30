@@ -6,8 +6,13 @@ on:
       test:
         description: Which test to run
         type: choice
-        default: testConditions
-        options: [testConditions, testStartAndLeave, testLongStream]
+        default: StreamTests/testConditions
+        options: [StreamTests/testConditions, StreamTests/testStartAndLeave, StreamTests/testLongStream, CompareTests/testExplore]
+      other:
+        description: Another app to build for a comparison
+        type: choice
+        default: none
+        options: [none, voidlink, moonlight]
       amount:
         description: Rounds for testStartAndLeave, or minutes for testLongStream
         default: "25"
@@ -59,12 +64,34 @@ jobs:
           xcrun simctl boot "$device" || true
           xcrun simctl bootstatus "$device" -b > /dev/null
         shell: bash
+      - name: Build the other app
+        if: inputs.other != 'none'
+        run: |
+          set -o pipefail
+          case "${{ inputs.other }}" in
+            voidlink) repository=The-Fried-Fish/VoidLink-previously-moonlight-zwm; version=db856af65135586110b374e85c60fe37271f49a8; name=VoidLink ;;
+            moonlight) repository=moonlight-stream/moonlight-ios; version=adb8372cd374f923b32e4070fb4476aedcc2618a; name=Moonlight ;;
+          esac
+          git clone -q --no-checkout "https://github.com/$repository.git" other
+          cd other
+          git checkout -q "$version"
+          git submodule -q update --init --recursive
+          [ -f setup-deps.py ] && python3 setup-deps.py
+          xcodebuild -list 2>/dev/null | tail -20
+          xcodebuild -project "$name.xcodeproj" -scheme "$name" -configuration Release -destination "id=$DEVICE" -derivedDataPath out \
+            ONLY_ACTIVE_ARCH=YES ARCHS=arm64 build 2>&1 | grep -E "error:|BUILD" | sort -u
+          app=$(find out/Build/Products/Release-iphonesimulator -maxdepth 1 -name "$name.app")
+          xcrun simctl install "$DEVICE" "$app"
+          echo "OTHER_APP=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" >> "$GITHUB_ENV"
+          du -sh "$app"
+        shell: bash
       - name: Start the test rig
         run: |
           binary=$(find Sunshine.app/Contents/MacOS -type f -perm +111 | head -1)
           nohup python3 Tests/Rig/rig.py "$RIG_FOLDER" "$PWD/$binary" > rig-output.txt 2>&1 &
-          for _ in $(seq 60); do curl -s http://127.0.0.1:9900/usage && break; sleep 1; done
+          for _ in $(seq 240); do curl -s http://127.0.0.1:9900/usage && break; sleep 1; done
           cat rig-output.txt
+          curl -sf http://127.0.0.1:9900/usage
       - name: Test
         timeout-minutes: 45
         env:
@@ -72,10 +99,11 @@ jobs:
           TEST_RUNNER_ROUNDS: ${{ inputs.amount }}
           TEST_RUNNER_MINUTES: ${{ inputs.amount }}
           TEST: ${{ inputs.test }}
+          TEST_RUNNER_OTHER_APP: ${{ env.OTHER_APP }}
         run: |
           set -o pipefail
           xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$DEVICE" -derivedDataPath build-sim \
-            -resultBundlePath stress.xcresult -only-testing:"UITests/StreamTests/$TEST" -collect-test-diagnostics never \
+            -resultBundlePath stress.xcresult -only-testing:"UITests/$TEST" -collect-test-diagnostics never \
             test-without-building 2>&1 | tee test-output.txt | grep -E "RESULT|error:|TEST|Executed|ThreadSanitizer|AddressSanitizer"
         shell: bash
       - name: Collect

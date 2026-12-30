@@ -1,7 +1,11 @@
 import Foundation
 
-/// Introduces this phone to a PC. You type the PIN on the PC, which proves to both sides that nobody
-/// is sitting in the middle. The cryptography is done by the connection library.
+/// Introduces this phone to a PC. You type the PIN on the PC, and each side learns the other's certificate.
+///
+/// The PIN has four digits because the PC's software requires it. Someone who is already intercepting the
+/// connection at that moment could work it out, so pairing should happen on a trusted network. Afterwards
+/// every connection is checked against the certificate, which can't be guessed.
+/// The cryptography is done by the connection library.
 enum Pairing {
     enum Problem: LocalizedError {
         case wrongPIN, busy, refused, failed

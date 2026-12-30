@@ -74,7 +74,7 @@ def start_host():
     config = os.path.join(FOLDER, "sunshine.conf")
     log = open(os.path.join(FOLDER, "sunshine-output.txt"), "a")
     host = subprocess.Popen([SUNSHINE, config], stdout=log, stderr=log)
-    for _ in range(60):
+    for _ in range(480):
         try:
             urllib.request.urlopen("http://127.0.0.1:47989/serverinfo", timeout=1)
             return "started"
