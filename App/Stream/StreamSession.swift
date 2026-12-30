@@ -89,8 +89,9 @@ final class StreamSession: Identifiable {
         self.network = network
         let settings = store.settings
         let size = screen.nativeBounds.size
-        choices = StreamMode.choices(
+        let choices = StreamMode.choices(
             screenWidth: Int(size.width), screenHeight: Int(size.height), maxFPS: max(60, screen.maximumFramesPerSecond))
+        self.choices = choices
 
         controllerNetwork = network.kind
         let controller = Self.controller(settings: settings, host: host, network: network)
