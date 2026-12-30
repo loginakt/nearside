@@ -30,7 +30,7 @@ final class VideoTests: XCTestCase {
         XCTAssertEqual(accepted, frames.count, "Frames were refused: \(String(describing: output.error))")
 
         let shown = try XCTUnwrap(output.displayedPixelBuffer(), "Nothing on the screen")
-        XCTAssertEqual(shown.withUnsafeBuffer { CVPixelBufferGetWidth($0) }, 640)
+        XCTAssertEqual(CVPixelBufferGetWidth(shown), 640)
         print("RESULT video \(format == VIDEO_FORMAT_H264 ? "H.264" : "HEVC"): \(accepted) of \(frames.count) frames accepted, and the picture is on the screen")
     }
 

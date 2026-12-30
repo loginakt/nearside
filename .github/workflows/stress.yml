@@ -57,12 +57,14 @@ jobs:
           device=$(xcrun simctl list devices available | grep -oE "iPhone [0-9]+ Pro \([0-9A-F-]{36}\)" | tail -1 | grep -oE "[0-9A-F-]{36}")
           echo "DEVICE=$device" >> "$GITHUB_ENV"
           case "${{ inputs.sanitizer }}" in
-            address) extra=(-enableAddressSanitizer YES) ;;
-            thread) extra=(-enableThreadSanitizer YES) ;;
+            address) extra=(CHECK_ADDRESS=YES) ;;
+            thread) extra=(CHECK_THREAD=YES) ;;
             *) extra=() ;;
           esac
           xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$device" -derivedDataPath build-sim "${extra[@]}" \
             build-for-testing 2>&1 | grep -E "error:|BUILD" | sort -u
+          # Proves the extra checking is really there.
+          find build-sim/Build/Products -path '*Nearside.app/Nearside*' -type f | xargs otool -L | grep -E 'clang_rt' | sort -u || true
           xcrun simctl boot "$device" || true
           xcrun simctl bootstatus "$device" -b > /dev/null
         shell: bash
@@ -114,6 +116,7 @@ jobs:
         if: always()
         run: |
           mkdir -p out
+          cp /tmp/nearside-check.* out/ 2>/dev/null && head -150 /tmp/nearside-check.* || echo "no sanitizer reports"
           xcrun xcresulttool export attachments --path stress.xcresult --output-path out/pictures || true
           cp "$RIG_FOLDER"/*.png out/ || true
           cp "$RIG_FOLDER"/*.log "$RIG_FOLDER"/sunshine-output.txt rig-output.txt test-output.txt out/ || true

@@ -11,6 +11,13 @@ final class StreamTests: RigTestCase {
         var mode = ""
     }
 
+    override func setUp() async throws {
+        try await super.setUp()
+        // Only read when the app was built with extra checking.
+        app.launchEnvironment["ASAN_OPTIONS"] = "log_path=/tmp/nearside-check"
+        app.launchEnvironment["TSAN_OPTIONS"] = "log_path=/tmp/nearside-check halt_on_error=0"
+    }
+
     // MARK: Tests
 
     /// One stream, taken through every condition in turn.
