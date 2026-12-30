@@ -1,0 +1,47 @@
+name: build
+on:
+  workflow_dispatch:
+  push:
+    paths-ignore: ["**.md", "bench/**", ".github/workflows/bench.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  core:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          set -o pipefail
+          swift test 2>&1 | grep -E "error:|warning:|RESULT|failed|Executed"
+        shell: bash
+  app:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: Scripts/setup.sh
+      - name: Build for iPhone
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -project Nearside.xcodeproj -scheme Nearside -configuration Release -destination generic/platform=iOS \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build 2>&1 | grep -E "error:|warning:|BUILD|^ld|Undefined|referenced from" | sort -u
+          du -sh build/Build/Products/Release-iphoneos/Nearside.app
+      - name: Test in the simulator
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -o pipefail
+          device=$(xcrun simctl list devices available | grep -oE "iPhone [0-9]+ Pro \([0-9A-F-]{36}\)" | tail -1 | grep -oE "[0-9A-F-]{36}")
+          for scheme in Nearside UITests; do
+            xcodebuild -project Nearside.xcodeproj -scheme "$scheme" -destination "id=$device" -derivedDataPath build-sim \
+              test 2>&1 | grep -E "error:|\*\* TEST|failed|^ld|Undefined|RESULT|Executed" | sort -u
+          done

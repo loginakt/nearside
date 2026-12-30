@@ -1,0 +1,391 @@
+import Foundation
+import Observation
+import Security
+import UIKit
+
+/// One streaming session, from tapping a game to leaving it. Survives lost connections.
+@MainActor @Observable
+final class StreamSession: Identifiable {
+    enum State: Equatable {
+        case connecting(String)
+        case streaming
+        case reconnecting(attempt: Int)
+        case ended(String?)
+    }
+
+    struct Stats: Equatable {
+        var mode: StreamMode
+        var fps = 0
+        var receivedKbps = 0
+        var targetKbps = 0
+        var roundTripMs: Int?
+        var hostMs = 0.0
+        var queueMs = 0.0
+        var worstQueueMs = 0.0
+        var holdMs = 0.0
+        var longestGapMs = 0.0
+        var lostFrames = 0
+        var totalLost = 0
+        var totalFrames = 0
+        var soundGaps = 0
+        var reconnects = 0
+        /// From tapping the game to the first picture.
+        var startMs = 0
+        /// From losing the connection to the next picture.
+        var lastRecoveryMs = 0
+    }
+
+    nonisolated let id = UUID()
+    let app: HostApp
+    let video = VideoRenderer()
+    private(set) var state = State.connecting("Finding your PC")
+    private(set) var stats: Stats
+    /// Set when the connection could carry a sharper picture than the one it started with.
+    private(set) var betterMode: StreamMode?
+    var isKeyboardShown = false
+    var isMenuShown = false { didSet { if isMenuShown { gamepads.releaseAll() } } }
+
+    private var host: SavedHost
+    private let store: HostStore
+    private let network: NetworkWatcher
+    private let choices: [StreamMode]
+    private let gamepads = Gamepads()
+    private let sound = SoundOutput()
+    private let reconnect = ReconnectPolicy()
+
+    private var engine: StreamEngine?
+    private var connection: HostConnection?
+    private var controller: QualityController
+    private var mode: StreamMode
+    private var work: Task<Void, Never>?
+    private var ticker: Task<Void, Never>?
+    private var bitrateRequest: Task<Void, Never>?
+    private var bitrateIsFixed = false
+    private var lastPackets = (video: UInt32(0), repaired: UInt32(0), bytes: UInt32(0))
+    private var clockStart = ContinuousClock.now
+    private var lostAt: ContinuousClock.Instant?
+    private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    private var isSuspended = false
+
+    init(host: SavedHost, app: HostApp, store: HostStore, network: NetworkWatcher, screen: UIScreen) {
+        self.host = host
+        self.app = app
+        self.store = store
+        self.network = network
+        let settings = store.settings
+        let size = screen.nativeBounds.size
+        choices = StreamMode.choices(
+            screenWidth: Int(size.width), screenHeight: Int(size.height), maxFPS: max(60, screen.maximumFramesPerSecond))
+
+        let ceiling = (network.kind == .mobile ? settings.maxMbpsOnMobile : settings.maxMbps) * 1000
+        let start = settings.picksQuality
+            ? host.goodKbps[network.kind.rawValue] ?? (network.kind == .wifi && !network.usesVPN ? 20_000 : 8_000)
+            : settings.manualMbps * 1000
+        controller = QualityController(start: start, ceiling: settings.picksQuality ? ceiling : max(start, 1000))
+        mode = settings.picksQuality ? StreamMode.best(for: start, from: choices) : settings.manualMode ?? choices[0]
+        stats = Stats(mode: mode)
+        stats.targetKbps = controller.target
+        bitrateIsFixed = !settings.picksQuality
+        video.evensOutMotion = settings.evensOutMotion
+    }
+
+    // MARK: Starting and leaving
+
+    func start() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        clockStart = .now
+        gamepads.onMenuShortcut = { [weak self] in Task { @MainActor in self?.isMenuShown = true } }
+        gamepads.start()
+        sound.start()
+        video.onFirstFrame = { [weak self] in Task { @MainActor in self?.pictureArrived() } }
+        work = Task { await self.connect(attempt: nil) }
+    }
+
+    /// Leaves the stream. The game keeps running on the PC unless `quitGame` is set.
+    func leave(quitGame: Bool = false, message: String? = nil) {
+        guard !isEnded else { return }
+        state = .ended(message)
+        work?.cancel()
+        ticker?.cancel()
+        bitrateRequest?.cancel()
+        gamepads.stop()
+        sound.stop()
+        UIApplication.shared.isIdleTimerDisabled = false
+        let (engine, connection) = (engine, connection)
+        self.engine = nil
+        Task {
+            await engine?.stop()
+            if quitGame { try? await connection?.quitApp() }
+        }
+    }
+
+    func switchToBetterMode() {
+        guard let better = betterMode else { return }
+        betterMode = nil
+        isMenuShown = false
+        mode = better
+        dropConnection()
+    }
+
+    private var isEnded: Bool { if case .ended = state { true } else { false } }
+    private var now: Double { clockStart.duration(to: .now) / .seconds(1) }
+
+    // MARK: Connecting
+
+    /// `attempt` is nil the first time, and counts up after a lost connection.
+    private func connect(attempt: Int?) async {
+        do {
+            let identity = try await ClientIdentity.load()
+            let found = try await HostFinder.reach(host, identity: identity)
+            guard found.info.isPaired else { throw HostConnection.Problem.notPaired }
+            remember(found)
+
+            let running = found.info.runningAppID
+            if let running, running != app.id, attempt == nil {
+                try await found.connection.quitApp()
+            }
+            if attempt != nil, running == nil {
+                return leave(message: "The game closed on your PC while the phone was disconnected.")
+            }
+            if attempt == nil { state = .connecting("Starting \(app.title)") }
+
+            let settings = store.settings
+            let hdr = settings.hdr && app.supportsHDR && UIScreen.main.potentialEDRHeadroom > 1
+            var key = [UInt8](repeating: 0, count: 16)
+            guard SecRandomCopyBytes(kSecRandomDefault, key.count, &key) == errSecSuccess else {
+                throw HostConnection.Problem.unexpectedReply
+            }
+            let launch = LaunchRequest(
+                appID: app.id, mode: mode, hdr: hdr, playSoundOnPC: settings.playSoundOnPC, sessionKey: key,
+                sessionKeyID: Int32.random(in: 0...Int32.max), controllerMask: Gamepads.connectedMask,
+                surroundInfo: Int(ns_stereo_info))
+            let sessionURL = try await found.connection.open(launch, resume: running == app.id)
+            try Task.checkCancellation()
+
+            if attempt == nil { state = .connecting("Waiting for the picture") }
+            let engine = StreamEngine(video: video) { [weak self] event in
+                if case .ended(let code) = event {
+                    Task { @MainActor in self?.connectionEnded(code: code) }
+                } else {
+                    self?.gamepads.handle(event)
+                }
+            }
+            self.engine = engine
+            try await engine.start(StreamEngine.Setup(
+                address: found.connection.address.host, info: found.info, sessionURL: sessionURL, mode: mode,
+                kbps: controller.target, hdr: hdr, allowsHEVC: true, sessionKey: launch.sessionKey,
+                sessionKeyID: launch.sessionKeyID, isRemote: network.usesVPN || network.kind != .wifi))
+            try Task.checkCancellation()
+            state = .streaming
+            stats.mode = mode
+            stats.targetKbps = controller.target
+            startTicking()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            await engine?.stop()
+            engine = nil
+            if let attempt, !(error is HostConnection.Problem), !reconnect.shouldGiveUp(elapsed: secondsLost) {
+                await retry(after: attempt)
+            } else {
+                leave(message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func retry(after attempt: Int) async {
+        let next = attempt + 1
+        state = .reconnecting(attempt: next)
+        try? await Task.sleep(for: .seconds(reconnect.wait(beforeAttempt: next)))
+        guard !Task.isCancelled else { return }
+        await connect(attempt: next)
+    }
+
+    private func remember(_ found: HostFinder.Found) {
+        connection = found.connection
+        host.addresses.removeAll { $0 == found.connection.address }
+        host.addresses.insert(found.connection.address, at: 0)
+        host.httpsPort = found.info.httpsPort
+        store.change(host.id) {
+            $0.addresses = host.addresses
+            $0.httpsPort = host.httpsPort
+            $0.name = found.info.name
+        }
+    }
+
+    private func pictureArrived() {
+        if let lostAt {
+            stats.lastRecoveryMs = Int(lostAt.duration(to: .now) / .milliseconds(1))
+            self.lostAt = nil
+        } else if stats.startMs == 0 {
+            stats.startMs = Int(clockStart.duration(to: .now) / .milliseconds(1))
+        }
+    }
+
+    // MARK: Losing and regaining the connection
+
+    private var secondsLost: Double { lostAt.map { $0.duration(to: .now) / .seconds(1) } ?? 0 }
+
+    private func connectionEnded(code: Int32) {
+        guard state == .streaming else { return }
+        switch code {
+        case ML_ERROR_GRACEFUL_TERMINATION:
+            leave(message: nil)
+        case ML_ERROR_PROTECTED_CONTENT:
+            leave(message: "Something on the PC's screen is copy-protected and can't be streamed.")
+        case ML_ERROR_UNEXPECTED_EARLY_TERMINATION, ML_ERROR_FRAME_CONVERSION:
+            leave(message: "The PC couldn't capture its screen. Restarting its streaming software usually fixes this.")
+        default:
+            dropConnection()
+        }
+    }
+
+    private func dropConnection() {
+        guard state == .streaming else { return }
+        state = .reconnecting(attempt: 0)
+        lostAt = .now
+        stats.reconnects += 1
+        ticker?.cancel()
+        let old = engine
+        engine = nil
+        work = Task {
+            await old?.stop()
+            guard !Task.isCancelled else { return }
+            await self.connect(attempt: 0)
+        }
+    }
+
+    func enteredBackground() {
+        guard !isEnded else { return }
+        gamepads.releaseAll()
+        // A quick look at another app shouldn't end the stream. iOS allows roughly this long.
+        backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
+            MainActor.assumeIsolated { self?.suspend() }
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(20))
+            if self.backgroundTask != .invalid { self.suspend() }
+        }
+    }
+
+    func enteredForeground() {
+        endBackgroundTask()
+        guard !isEnded else { return }
+        sound.resume()
+        if isSuspended {
+            isSuspended = false
+            lostAt = .now
+            state = .reconnecting(attempt: 0)
+            work = Task { await self.connect(attempt: 0) }
+        } else if state == .streaming {
+            video.restartPicture()
+        }
+    }
+
+    private func suspend() {
+        guard !isEnded, !isSuspended else { return endBackgroundTask() }
+        isSuspended = true
+        work?.cancel()
+        ticker?.cancel()
+        let old = engine
+        engine = nil
+        Task {
+            await old?.stop()
+            self.endBackgroundTask()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    // MARK: Once a second
+
+    private func startTicking() {
+        ticker?.cancel()
+        _ = video.takeCounters()
+        lastPackets = (0, 0, 0)
+        ticker = Task {
+            var silence = SilenceDetector()
+            var clearSeconds = 0
+            var quarter = 0
+            let network = self.network.changes
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled, self.state == .streaming else { return }
+                // Having just changed networks is good reason to suspect the worst sooner.
+                silence.limit = self.network.changes == network ? 3 : 1
+                if silence.isSilent(totalBytes: Self.totalBytes(), now: self.now) { return self.dropConnection() }
+                quarter += 1
+                guard quarter % 4 == 0 else { continue }
+                clearSeconds = self.tick() ? clearSeconds + 1 : 0
+                self.offerBetterMode(clearSeconds: clearSeconds)
+            }
+        }
+    }
+
+    private static func totalBytes() -> UInt64 {
+        var picture = RTP_VIDEO_STATS(), audio = RTP_AUDIO_STATS()
+        LiGetRTPVideoStats(&picture)
+        LiGetRTPAudioStats(&audio)
+        return UInt64(picture.byteCountReceived) + UInt64(audio.byteCountReceived)
+    }
+
+    /// Returns true when the connection had no trouble.
+    private func tick() -> Bool {
+        let counters = video.takeCounters()
+        var picture = RTP_VIDEO_STATS()
+        LiGetRTPVideoStats(&picture)
+
+        var roundTrip: UInt32 = 0, variance: UInt32 = 0
+        let ms = LiGetEstimatedRttInfo(&roundTrip, &variance) ? Double(roundTrip) : nil
+        let kbps = Double(picture.byteCountReceived &- lastPackets.bytes) * 8 / 1000
+        let sample = LinkSample(
+            receivedKbps: kbps, framesReceived: counters.received, framesLost: counters.lost,
+            packetsReceived: Int(picture.packetCountVideo &- lastPackets.video),
+            packetsRepaired: Int(picture.packetCountFecRecovered &- lastPackets.repaired), roundTripMs: ms)
+        lastPackets = (picture.packetCountVideo, picture.packetCountFecRecovered, picture.byteCountReceived)
+
+        stats.fps = counters.received
+        stats.receivedKbps = Int(kbps)
+        stats.roundTripMs = ms.map { Int($0) }
+        stats.hostMs = counters.hostMs
+        stats.queueMs = counters.queueMs
+        stats.worstQueueMs = counters.worstQueueMs
+        stats.holdMs = counters.holdMs
+        stats.longestGapMs = counters.longestGapMs
+        stats.lostFrames = counters.lost
+        stats.totalLost += counters.lost
+        stats.totalFrames += counters.received
+        stats.soundGaps = Int(ns_audio_get_stats().gaps)
+
+        if !bitrateIsFixed, let target = controller.update(sample, now: now) { apply(target) }
+        return counters.lost == 0 && counters.received > 0
+    }
+
+    private func apply(_ kbps: Int) {
+        // Only the newest value matters.
+        bitrateRequest?.cancel()
+        bitrateRequest = Task {
+            do {
+                try await connection?.setBitrate(kbps)
+                stats.targetKbps = kbps
+                if kbps >= 2_000 { store.change(host.id) { $0.goodKbps[network.kind.rawValue] = kbps } }
+            } catch HostConnection.Problem.http(404) {
+                // This PC's software can't change bitrate during a stream.
+                bitrateIsFixed = true
+            } catch {}
+        }
+    }
+
+    private func offerBetterMode(clearSeconds: Int) {
+        guard store.settings.picksQuality, clearSeconds >= 10 else { return }
+        let best = StreamMode.best(for: controller.target, from: choices)
+        // Worth a short interruption only for a clear improvement.
+        let isBetter = best.comfortableKbps > mode.comfortableKbps * 3 / 2
+        betterMode = isBetter ? best : nil
+    }
+}

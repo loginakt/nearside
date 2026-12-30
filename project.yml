@@ -1,0 +1,108 @@
+# XcodeGen turns this into the Xcode project. Run Scripts/setup.sh first.
+name: Nearside
+options:
+  deploymentTarget: { iOS: "18.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CLANG_ENABLE_MODULES: YES
+    GCC_C_LANGUAGE_STANDARD: gnu11
+    DEPS: $(SRCROOT)/Vendor/apple-deps
+    HEADER_SEARCH_PATHS:
+      - $(SRCROOT)/Vendor/moonlight-common-c/src
+      - $(DEPS)/opus/include/opus
+      - $(DEPS)/openssl/include
+      - $(DEPS)/libexpat/include
+    "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": [$(DEPS)/openssl/lib/iOS, $(DEPS)/libexpat/lib/iOS, $(DEPS)/opus/lib/iOS]
+    "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": [$(DEPS)/openssl/lib/iOS-Sim, $(DEPS)/libexpat/lib/iOS-Sim, $(DEPS)/opus/lib/iOS-Sim]
+targets:
+  Connection:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: Vendor/moonlight-common-c/src
+        includes: ["*.c", "*.h"]
+      - path: Vendor/moonlight-common-c/enet
+        includes: [callbacks.c, compress.c, host.c, list.c, packet.c, peer.c, protocol.c, unix.c]
+      - path: Vendor/moonlight-common-c/nanors
+        includes: [rs.c, deps/obl/oblas_common.c, deps/obl/oblas_lite.c]
+    settings:
+      base:
+        GCC_PREPROCESSOR_DEFINITIONS: [NDEBUG, __APPLE_USE_RFC_3542, HAS_SOCKLEN_T]
+        # Decoding error-corrected packets must keep up even in debug builds.
+        GCC_OPTIMIZATION_LEVEL: "3"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/Vendor/moonlight-common-c/enet/include
+          - $(SRCROOT)/Vendor/moonlight-common-c/nanors
+          - $(SRCROOT)/Vendor/moonlight-common-c/nanors/deps
+          - $(SRCROOT)/Vendor/moonlight-common-c/nanors/deps/obl
+  Nearside:
+    type: application
+    platform: iOS
+    sources: [App, Core, Bridge]
+    dependencies:
+      - target: Connection
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.nearside.client
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_OBJC_BRIDGING_HEADER: Bridge/Nearside-Bridging-Header.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GCC_TREAT_WARNINGS_AS_ERRORS: YES
+        OTHER_LDFLAGS: [-lssl, -lcrypto, -lexpat, -lopus]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Nearside
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.games
+        LSSupportsGameMode: true
+        GCSupportsGameMode: true
+        GCSupportsControllerUserInteraction: true
+        GCSupportedGameControllers: [{ ProfileName: ExtendedGamepad }]
+        CADisableMinimumFrameDurationOnPhone: true
+        UIApplicationSupportsIndirectInputEvents: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        ITSAppUsesNonExemptEncryption: false
+        NSBonjourServices: [_nvstream._tcp]
+        NSLocalNetworkUsageDescription: Nearside looks for your PC on this network and streams from it.
+        # A PC is reached by address and signs its own certificate, which this setting would refuse.
+        # HostConnection checks that certificate itself. See its notes on where plain HTTP is used.
+        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true }
+  AppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests/App]
+    dependencies:
+      - target: Nearside
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+  UITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Tests/UI]
+    dependencies:
+      - target: Nearside
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Nearside:
+    build:
+      targets: { Nearside: all }
+    test:
+      targets: [AppTests]
+  UITests:
+    build:
+      targets: { Nearside: all, UITests: [test] }
+    test:
+      targets: [UITests]
