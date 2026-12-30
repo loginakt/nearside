@@ -122,7 +122,11 @@ def note(text):
 def notice_stalls():
     """Records when this Mac itself is too busy, so that isn't blamed on the app."""
     last_report = 0
+    dead = None
     while True:
+        if host and host is not dead and host.poll() not in (None, -9):  # The tests stop it with 9 on purpose.
+            dead = host
+            note(f"THE HOST DIED by itself, code {host.poll()}. Nothing after this says anything about the app.")
         start = time.monotonic()
         time.sleep(0.2)
         late = time.monotonic() - start - 0.2

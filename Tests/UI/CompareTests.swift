@@ -37,7 +37,9 @@ final class CompareTests: RigTestCase {
     }
 
     private func dismissIntroductions(until target: XCUIElement) async throws {
-        for _ in 0..<12 {
+        for pass in 0..<16 {
+            // Both apps usually find the PC by themselves, but not always on these Macs.
+            if pass == 5 || pass == 10, !target.exists { try await addByAddress() }
             for name in ["OK", "Got it!", "Allow", "Close"] {
                 for element in [app.buttons[name].firstMatch, app.staticTexts[name].firstMatch] where element.exists && element.isHittable {
                     element.tap()
@@ -49,6 +51,20 @@ final class CompareTests: RigTestCase {
         }
         print("SCREEN before pairing\n\(app.debugDescription)")
         throw Failure("Couldn't get to the pairing button")
+    }
+
+    private func addByAddress() async throws {
+        let add = button(containing: "Add Host").exists
+            ? button(containing: "Add Host") : app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Add Host'")).firstMatch
+        guard add.exists, add.isHittable else { return }
+        add.tap()
+        let field = app.alerts.textFields.firstMatch
+        guard field.waitForExistence(timeout: 5) else { return }
+        field.tap()
+        field.typeText("127.0.0.1")
+        app.alerts.buttons["OK"].tap()
+        log("added the PC by its address")
+        try await Task.sleep(for: .seconds(5))
     }
 
     private func enterPIN() async throws {

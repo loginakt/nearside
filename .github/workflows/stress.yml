@@ -31,6 +31,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Start a quiet simulator
+        run: |
+          device=$(xcrun simctl list devices available | grep -oE "iPhone [0-9]+ Pro \([0-9A-F-]{36}\)" | tail -1 | grep -oE "[0-9A-F-]{36}")
+          echo "DEVICE=$device" >> "$GITHUB_ENV"
+          Tests/Rig/calm.sh start "$device"
       - name: Build the lag meter
         run: swiftc -O Tests/Rig/timecode.swift -o timecode
       - run: Scripts/setup.sh && echo "RIG_FOLDER=$PWD/rig" >> "$GITHUB_ENV"
@@ -54,19 +59,15 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          device=$(xcrun simctl list devices available | grep -oE "iPhone [0-9]+ Pro \([0-9A-F-]{36}\)" | tail -1 | grep -oE "[0-9A-F-]{36}")
-          echo "DEVICE=$device" >> "$GITHUB_ENV"
           case "${{ inputs.sanitizer }}" in
             address) extra=(CHECK_ADDRESS=YES) ;;
             thread) extra=(CHECK_THREAD=YES) ;;
             *) extra=() ;;
           esac
-          xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$device" -derivedDataPath build-sim "${extra[@]}" \
+          xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$DEVICE" -derivedDataPath build-sim "${extra[@]}" \
             build-for-testing 2>&1 | grep -E "error:|BUILD" | sort -u
           # Proves the extra checking is really there.
           find build-sim/Build/Products -path '*Nearside.app/Nearside*' -type f | xargs otool -L | grep -E 'clang_rt' | sort -u || true
-          xcrun simctl boot "$device" || true
-          xcrun simctl bootstatus "$device" -b > /dev/null
         shell: bash
       - name: Build the other app
         if: inputs.other != 'none'
@@ -98,6 +99,7 @@ jobs:
           for _ in $(seq 240); do curl -s http://127.0.0.1:9900/usage && break; sleep 1; done
           cat rig-output.txt
           curl -sf http://127.0.0.1:9900/usage
+      - run: Tests/Rig/calm.sh wait
       - name: Test
         timeout-minutes: 60
         env:
