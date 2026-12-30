@@ -115,6 +115,25 @@ def write_settings(width, height, fps, mbps):
     return "written"
 
 
+def note(text):
+    print(time.strftime("%H:%M:%S", time.gmtime()) + f".{int(time.time() * 1000) % 1000:03} {text}", flush=True)
+
+
+def notice_stalls():
+    """Records when this Mac itself is too busy, so that isn't blamed on the app."""
+    last_report = 0
+    while True:
+        start = time.monotonic()
+        time.sleep(0.2)
+        late = time.monotonic() - start - 0.2
+        if late > 0.5 or start - last_report > 30:
+            last_report = start
+            busiest = subprocess.run(["ps", "-axro", "%cpu=,rss=,comm="], capture_output=True, text=True).stdout.splitlines()[:6]
+            swap = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True).stdout.split("free")[0].strip()
+            names = ", ".join(f"{os.path.basename(line.split(None, 2)[2])} {line.split()[0]}% {int(line.split()[1]) // 1024} MB" for line in busiest)
+            note(f"{f'STALL {late:.1f} s' if late > 0.5 else 'load'} {os.getloadavg()[0]:.1f}, swap {swap}; {names}")
+
+
 def watch(seconds):
     done = subprocess.run([TIMECODE, "watch", str(seconds)], capture_output=True, text=True, timeout=seconds + 60)
     return done.stdout.strip() or done.stderr.strip()[-500:]
@@ -127,8 +146,10 @@ def outage(seconds, watching):
     watcher.start()
     time.sleep(3)
     network(loss=1)
+    note("connection cut")
     time.sleep(seconds)
     network()
+    note("connection back")
     watcher.join()
     return result[0] if result else "no result"
 
@@ -157,6 +178,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply = "ok"
             else:
                 reply = "unknown"
+            if url.path in ("/net", "/host", "/outage"):
+                note(f"{self.path} {reply}")
             self.send_response(200)
         except Exception as problem:  # Reported to the test, which fails with the message.
             self.send_response(500)
@@ -177,4 +200,5 @@ with open(os.path.join(FOLDER, "apps.json"), "w") as file:
 subprocess.run([SUNSHINE, os.path.join(FOLDER, "sunshine.conf"), "--creds", USER, PASSWORD], capture_output=True, timeout=60)
 print(start_host(), flush=True)
 subprocess.Popen([TIMECODE, "show"])
+threading.Thread(target=notice_stalls, daemon=True).start()
 http.server.ThreadingHTTPServer(("127.0.0.1", 9900), Handler).serve_forever()

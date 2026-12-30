@@ -37,14 +37,17 @@ class RigTestCase: XCTestCase {
         _ = try? await rig("picture?name=" + (name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "picture"))
     }
 
-    /// Takes whichever app is streaming through every condition, judging it only by the picture it shows.
-    func measureFromOutside(_ app: String) async throws {
+    /// Takes whichever app is streaming through every condition, judging it only by the picture it shows. The test
+    /// Mac is slow until it has been busy for a while, so the first part doesn't count, and "clean" is measured
+    /// again and again to show how much the numbers move by themselves.
+    func measureFromOutside(_ app: String, _ streaming: XCUIApplication) async throws {
         try await Task.sleep(for: .seconds(8))
         await keepPicture("\(app) streaming")
         for (name, change, seconds) in [
-            ("clean", "net", 20), ("1% loss", "net?loss=0.01", 20), ("5% loss", "net?loss=0.05", 20),
-            ("100 ms round trip", "net?delay=100", 20), ("5 Mbps", "net?kbps=5000&delay=30", 40),
-            ("2.5 Mbps", "net?kbps=2500&delay=30", 40), ("clean again", "net", 20),
+            ("warming up, doesn't count", "net", 60), ("clean 1", "net", 20), ("1% loss", "net?loss=0.01", 20),
+            ("5% loss", "net?loss=0.05", 20), ("clean 2", "net", 20), ("100 ms round trip", "net?delay=100", 20),
+            ("5 Mbps", "net?kbps=5000&delay=30", 40), ("clean 3", "net", 30),
+            ("2.5 Mbps", "net?kbps=2500&delay=30", 40), ("clean 4", "net", 30),
         ] {
             _ = try await rig(change)
             log("\(app), \(name): \(try await rig("watch?seconds=\(seconds)"))")
@@ -55,5 +58,9 @@ class RigTestCase: XCTestCase {
             await keepPicture("\(app) after \(seconds)")
         }
         log("\(app), memory MB and CPU %: \(try await rig("usage"))")
+        // Leaves nothing running that could disturb the next app.
+        streaming.terminate()
+        _ = try await rig("host?run=0")
+        _ = try await rig("host?run=1")
     }
 }

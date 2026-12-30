@@ -111,3 +111,4 @@ schemes:
       targets: { Nearside: all, UITests: [test] }
     test:
       targets: [UITests]
+      captureScreenshotsAutomatically: false  # Otherwise Xcode films the whole test, which slows the Mac down.

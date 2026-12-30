@@ -17,17 +17,19 @@ final class CompareTests: RigTestCase {
         pair.tap()
         try await enterPIN()
         try await open("Desktop")
-        try await measureFromOutside("VoidLink")
+        try await measureFromOutside("VoidLink", app)
     }
 
     func testMoonlight() async throws {
         app.launch()
         try await Task.sleep(for: .seconds(10))
-        try await dismissIntroductions(until: app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'runner' OR label CONTAINS '.local'")).firstMatch)
-        app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'runner' OR label CONTAINS '.local'")).firstMatch.tap()
+        // The button for a PC has no name of its own, only the text inside it does.
+        let host = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'runner' OR label CONTAINS '.local'")).firstMatch
+        try await dismissIntroductions(until: host)
+        host.tap()
         try await enterPIN()
         try await open("Desktop")
-        try await measureFromOutside("Moonlight")
+        try await measureFromOutside("Moonlight", app)
     }
 
     private func button(containing text: String) -> XCUIElement {

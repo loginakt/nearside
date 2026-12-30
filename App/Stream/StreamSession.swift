@@ -177,6 +177,9 @@ final class StreamSession: Identifiable {
         Self.log.notice("\(step, privacy: .public) at \(Int(self.now * 1000), privacy: .public) ms")
     }
 
+    /// The type of an error without its message, which could contain an address.
+    private static func kind(of error: Error) -> String { "\((error as NSError).domain) \((error as NSError).code)" }
+
     // MARK: Connecting
 
     /// `attempt` is nil the first time, and counts up after a lost connection. `old` is the connection this one replaces.
@@ -185,7 +188,8 @@ final class StreamSession: Identifiable {
             // Closing politely can take two seconds when nobody answers, so look for the PC meanwhile.
             async let closed: Void? = old?.stop()
             let identity = try await ClientIdentity.load()
-            let found = try await HostFinder.reach(host, identity: identity, usesVPN: network.usesVPN)
+            let patience = attempt == nil ? 3 : reconnect.giveUpAfter - secondsLost
+            let found = try await HostFinder.reach(host, identity: identity, network: network, patience: patience)
             note("found the PC")
             _ = await closed
             note("old connection closed")
@@ -244,6 +248,7 @@ final class StreamSession: Identifiable {
             return
         } catch {
             guard !Task.isCancelled else { return }
+            note("couldn't connect (\(Self.kind(of: error)))")
             await engine?.stop()
             engine = nil
             if let attempt, !(error is HostConnection.Problem), !reconnect.shouldGiveUp(elapsed: secondsLost) {
@@ -378,8 +383,10 @@ final class StreamSession: Identifiable {
             var bytes = 0
             let network = self.network.changes
             while !Task.isCancelled {
+                let slept = self.now
                 try? await Task.sleep(for: .seconds(1 / Double(Self.ticksPerSecond)))
                 guard !Task.isCancelled, self.state == .streaming else { return }
+                if self.now - slept > 1 { self.note("the app stood still for \(Int((self.now - slept) * 1000)) ms") }
                 // Having just changed networks is good reason to suspect the worst sooner.
                 silence.limit = self.network.changes == network ? 3 : 1
                 if silence.isSilent(totalBytes: Self.totalBytes(), now: self.now) { return self.dropConnection() }
@@ -466,18 +473,31 @@ final class StreamSession: Identifiable {
         guard bitrateRequest == nil else { return }
         bitrateRequest = Task {
             defer { bitrateRequest = nil }
+            var refusals = 0
             while !Task.isCancelled, let next = wantedKbps {
                 wantedKbps = nil
                 do {
                     try await connection?.setBitrate(next)
                     stats.targetKbps = next
-                } catch HostConnection.Problem.http(404), HostReply.Problem.refused(code: 403, _) {
+                    refusals = 0
+                } catch HostReply.Problem.refused(code: 400, _) {
+                    note("the PC turned down \(next) kbps")
+                } catch let error where error is HostReply.Problem || error is HostConnection.Problem {
+                    // The PC answered, so this isn't the connection. Vibepollo also says no when it hasn't quite
+                    // started the stream yet, so ask again before believing it.
+                    refusals += 1
+                    guard refusals >= 3 else {
+                        if wantedKbps == nil { wantedKbps = next }
+                        try? await Task.sleep(for: .milliseconds(500))
+                        continue
+                    }
                     note("this PC can't change the bitrate during a stream")
                     canChangeBitrate = false
                     wantedKbps = nil
                     controller = QualityController(start: stats.targetKbps, ceiling: controller.ceiling)
                 } catch {
-                    note("a bitrate request got lost")
+                    guard !Task.isCancelled else { return }
+                    note("a bitrate request got lost (\(Self.kind(of: error)))")
                     if wantedKbps == nil { wantedKbps = next }
                     try? await Task.sleep(for: .milliseconds(200))
                 }

@@ -7,7 +7,7 @@ on:
         description: Which test to run
         type: choice
         default: StreamTests/testConditions
-        options: [StreamTests/testConditions, StreamTests/testStartAndLeave, StreamTests/testLongStream, StreamTests/testFromOutside, StreamTests/testFromOutsideAt720p, CompareTests/testVoidLink, CompareTests/testMoonlight]
+        options: [StreamTests/testConditions, StreamTests/testStartAndLeave, StreamTests/testLongStream, StreamTests/testFromOutside, StreamTests/testFromOutsideAt720p, CompareTests/testVoidLink, CompareTests/testMoonlight, CompareTests/testVoidLink StreamTests/testFromOutsideAt720p, StreamTests/testFromOutsideAt720p CompareTests/testVoidLink, CompareTests/testMoonlight StreamTests/testFromOutsideAt720p]
       other:
         description: Another app to build for a comparison
         type: choice
@@ -99,7 +99,7 @@ jobs:
           cat rig-output.txt
           curl -sf http://127.0.0.1:9900/usage
       - name: Test
-        timeout-minutes: 45
+        timeout-minutes: 60
         env:
           TEST_RUNNER_RIG: "1"
           TEST_RUNNER_ROUNDS: ${{ inputs.amount }}
@@ -108,20 +108,26 @@ jobs:
           TEST_RUNNER_OTHER_APP: ${{ env.OTHER_APP }}
         run: |
           set -o pipefail
-          xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$DEVICE" -derivedDataPath build-sim \
-            -resultBundlePath stress.xcresult -only-testing:"UITests/$TEST" -collect-test-diagnostics never \
-            test-without-building 2>&1 | tee test-output.txt | grep -E "RESULT|error:|TEST|Executed|ThreadSanitizer|AddressSanitizer"
+          failed=0
+          for test in $TEST; do  # One after the other on the same Mac, which is the only fair way to compare.
+            xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$DEVICE" -derivedDataPath build-sim \
+              -resultBundlePath "stress-${test#*/}.xcresult" -only-testing:"UITests/$test" -collect-test-diagnostics never \
+              test-without-building 2>&1 | tee -a test-output.txt | grep -E "RESULT|error:|TEST|Executed|ThreadSanitizer|AddressSanitizer" || failed=1
+          done
+          exit $failed
         shell: bash
       - name: Collect
         if: always()
         run: |
           mkdir -p out
           cp /tmp/nearside-check.* out/ 2>/dev/null && head -150 /tmp/nearside-check.* || echo "no sanitizer reports"
-          xcrun xcresulttool export attachments --path stress.xcresult --output-path out/pictures || true
+          for result in stress-*.xcresult; do xcrun xcresulttool export attachments --path "$result" --output-path "out/$result" || true; done
           cp "$RIG_FOLDER"/*.png out/ || true
           cp "$RIG_FOLDER"/*.log "$RIG_FOLDER"/sunshine-output.txt rig-output.txt test-output.txt out/ || true
           xcrun simctl spawn "$DEVICE" log show --last 60m --style compact --predicate 'subsystem == "Nearside"' > out/app-log.txt 2>&1 || true
-          tail -30 out/app-log.txt || true
+          grep -v "got lost" out/app-log.txt | tail -80 || true
+          grep -v " load " rig-output.txt | tail -80 || true
+          grep " load " rig-output.txt | tail -12 || true
           cp ~/Library/Logs/DiagnosticReports/Nearside* out/ 2>/dev/null || true
           screencapture -x out/screen.png || true
           tail -40 "$RIG_FOLDER/sunshine.log" || true

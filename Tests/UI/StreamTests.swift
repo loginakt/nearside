@@ -40,7 +40,8 @@ final class StreamTests: RigTestCase {
             try await Task.sleep(for: .seconds(seconds))
             _ = try await rig("net")
             let recovered = try await waitForPicture(after: before, timeout: 40)
-            log("no connection for \(Int(seconds)) s: picture back \(recovered) s after the connection was, reconnected \(try reading().reconnects - before.reconnects) times")
+            let after = try reading()
+            log("no connection for \(Int(seconds)) s: seen again \(recovered) s after the connection was, reconnected \(after.reconnects - before.reconnects) times, by the app's own clock \(after.reconnects > before.reconnects ? "\(after.recoveryMs) ms from noticing to a picture" : "never gone")")
         }
 
         let before = try reading()
@@ -60,7 +61,7 @@ final class StreamTests: RigTestCase {
         app.launch()
         try await pair()
         try await startStream(showStats: false)
-        try await measureFromOutside("Nearside")
+        try await measureFromOutside("Nearside", app)
     }
 
     /// The picture size and bitrate that VoidLink and Moonlight start with, and nothing automatic.
@@ -72,7 +73,7 @@ final class StreamTests: RigTestCase {
         app.launch()
         try await pair()
         try await startStream(showStats: false)
-        try await measureFromOutside("Nearside at 720p")
+        try await measureFromOutside("Nearside at 720p", app)
     }
 
     /// Starting and leaving over and over finds leaks, races and crashes.

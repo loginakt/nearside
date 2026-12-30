@@ -18,20 +18,29 @@ enum HostFinder {
     ///
     /// With a VPN on, the PC's name is tried too. Tailscale understands names, so a PC paired at home works away from
     /// home without typing another address.
-    static func reach(_ host: SavedHost, identity: ClientIdentity, usesVPN: Bool) async throws -> Found {
-        var addresses = host.addresses
-        if usesVPN, let first = addresses.first, let named = HostAddress(host.name) {
+    ///
+    /// `patience` is how many seconds to keep starting new tries. After a lost connection that is long, so the stream
+    /// is back as soon as the PC can be reached instead of at the next retry.
+    static func reach(_ host: SavedHost, identity: ClientIdentity, network: NetworkWatcher, patience: Double = 3) async throws -> Found {
+        var tries = host.addresses.map { (address: $0, needsVPN: false) }
+        if let first = host.addresses.first, let named = HostAddress(host.name) {
             let guess = HostAddress(host: named.host, port: first.port)
-            if !addresses.contains(guess) { addresses.append(guess) }
+            if !host.addresses.contains(guess) { tries.append((guess, true)) }
         }
+        // One lost packet can hold a connection up for seconds, so fresh tries follow until one gets through.
+        let starts: [Double] = [0, 0.7, 1.5] + Array(stride(from: 3, through: max(3, patience), by: 1.5))
         return try await withThrowingTaskGroup(of: Found.self) { group in
-            // One lost packet can hold a connection up for seconds, so fresh tries follow until one gets through.
-            for (address, delay) in addresses.flatMap({ address in [0.0, 0.7, 1.5, 3].map { (address, $0) } }) {
-                group.addTask {
-                    try await Task.sleep(for: .seconds(delay))
-                    let connection = HostConnection(
-                        address: address, httpsPort: host.httpsPort, certificate: host.certificate, identity: identity)
-                    return Found(connection: connection, info: try await connection.info())
+            for start in starts {
+                for (address, needsVPN) in tries {
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(start))
+                        // Asked late, because the VPN may still be starting.
+                        let hasVPN = await network.usesVPN
+                        if needsVPN, !hasVPN { throw Problem.unreachable }
+                        let connection = HostConnection(
+                            address: address, httpsPort: host.httpsPort, certificate: host.certificate, identity: identity)
+                        return Found(connection: connection, info: try await connection.info())
+                    }
                 }
             }
             var refusal: Error?
@@ -40,14 +49,25 @@ enum HostFinder {
                 case .success(let found):
                     group.cancelAll()
                     return found
+                case .failure(is WaitedLongEnough):
+                    group.cancelAll()
+                    throw refusal ?? Problem.unreachable
                 case .failure(let error):
-                    // A PC that answered and said no is more useful to report than a timeout elsewhere.
-                    if error is HostConnection.Problem || error is HostReply.Problem { refusal = refusal ?? error }
+                    // A PC that answered and said no is more useful to report than a timeout elsewhere. Another address
+                    // may still work, for example when something on this network answers in the PC's place.
+                    guard refusal == nil, error is HostConnection.Problem || error is HostReply.Problem else { continue }
+                    refusal = error
+                    group.addTask {
+                        try await Task.sleep(for: .seconds(4))
+                        throw WaitedLongEnough()
+                    }
                 }
             }
             throw refusal ?? Problem.unreachable
         }
     }
+
+    private struct WaitedLongEnough: Error {}
 }
 
 /// Finds PCs that announce themselves on the local network.

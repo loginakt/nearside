@@ -63,6 +63,16 @@ final class SecurityTests: XCTestCase {
         XCTAssertFalse(server.requests.contains("/ok"))
     }
 
+    /// Sunshine answers "200 OK" to requests it doesn't know, with the 404 only in the text, and then a second reply.
+    func testUnderstandsSunshineSayingNo() async throws {
+        let connection = HostConnection(
+            address: HostAddress(host: "127.0.0.1"), httpsPort: server.port, certificate: rightCertificate, identity: identity)
+        do {
+            try await connection.setBitrate(5_000)
+            XCTFail("Took a refusal for a yes")
+        } catch HostReply.Problem.refused(code: 404, _) {}
+    }
+
     @MainActor func testSavedFile() throws {
         let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID()).json")
         defer { try? FileManager.default.removeItem(at: url) }
@@ -112,10 +122,14 @@ private final class TinyServer: @unchecked Sendable {
 
     func stop() { listener.cancel() }
 
+    private static let notFound = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<root status_code=\"404\"/>"
+
     private static func reply(to path: String) -> Data {
         switch path {
         case "/redirect": Data("HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\n\r\n".utf8)
         case "/huge": Data("HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n".utf8) + Data(count: 100_000)
+        case "/bitrate?bitrate=5000":
+            Data("HTTP/1.1 200 OK\r\nContent-Length: \(notFound.utf8.count)\r\n\r\n\(notFound)HTTP/1.1 404 NOT FOUND\r\n\(notFound)".utf8)
         default: Data("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".utf8)
         }
     }

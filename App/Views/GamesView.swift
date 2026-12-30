@@ -69,7 +69,7 @@ struct GamesView: View {
         defer { isLoading = false }
         do {
             let identity = try await ClientIdentity.load()
-            let found = try await HostFinder.reach(host, identity: identity, usesVPN: network.usesVPN)
+            let found = try await HostFinder.reach(host, identity: identity, network: network)
             let list = try await found.connection.apps()
             (apps, runningID, problem) = (list, found.info.runningAppID, nil)
             for app in list where art[app.id] == nil {
