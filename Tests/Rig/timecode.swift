@@ -8,13 +8,20 @@ import AppKit
 import ScreenCaptureKit
 
 let bits = 20
-let columns = bits + 3  // Magenta, the time, a check square, magenta.
+let checkBits = 4
+let columns = bits + checkBits + 2  // Magenta, the time, its checksum, yellow. The ends show which way round it is.
 
 func gray(_ value: Int) -> Int { value ^ (value >> 1) }
 func plain(_ gray: Int) -> Int {
     var value = gray, shift = 1
     while shift < bits { value ^= value >> shift; shift <<= 1 }
     return value
+}
+
+func checksum(_ code: Int) -> Int {
+    var (rest, sum) = (code, 5)
+    while rest > 0 { sum = (sum * 3 + rest & 15) & 15; rest >>= 4 }
+    return sum
 }
 
 // MARK: Showing
@@ -33,15 +40,14 @@ final class CodeView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let time = Int((CACurrentMediaTime() - start) * 1000) & ((1 << bits) - 1)
-        let code = gray(time)
+        let code = gray(time) << checkBits | checksum(gray(time))
         let cell = bounds.width / CGFloat(columns)
-        let magenta = CGColor(srgbRed: 1, green: 0, blue: 1, alpha: 1)
         for column in 0..<columns {
             let color: CGColor
             switch column {
-            case 0, columns - 1: color = magenta
-            case columns - 2: color = code.nonzeroBitCount % 2 == 1 ? .white : .black
-            default: color = code >> (bits - column) & 1 == 1 ? .white : .black
+            case 0: color = CGColor(srgbRed: 1, green: 0, blue: 1, alpha: 1)
+            case columns - 1: color = CGColor(srgbRed: 1, green: 1, blue: 0, alpha: 1)
+            default: color = code >> (columns - 2 - column) & 1 == 1 ? .white : .black
             }
             context.setFillColor(color)
             context.fill(CGRect(x: CGFloat(column) * cell, y: 0, width: cell + 1, height: bounds.height))
@@ -75,7 +81,7 @@ final class CodeView: NSView {
     window.orderFrontRegardless()
 }
 
-/// The same blocks every time, large and small, and never magenta.
+/// The same blocks every time, large and small, and never red enough to be mistaken for the ends of a code.
 func blocks(width: Int, height: Int, seed: UInt64) -> CGImage {
     var state = seed
     func next() -> Int {
@@ -125,51 +131,62 @@ func blocks(width: Int, height: Int, seed: UInt64) -> CGImage {
 
 // MARK: Watching
 
+/// One line of pixels across the picture, or down it when the app is on its side.
+struct Line: Hashable {
+    let position: Int
+    let isDown: Bool
+}
+
 struct Picture {
     let width: Int, height: Int, stride: Int
     let bytes: UnsafePointer<UInt8>  // Blue, green, red, unused.
 
-    func isMagenta(_ x: Int, _ y: Int) -> Bool {
-        let p = bytes + y * stride + x * 4
-        return p[2] > 150 && p[1] < 110 && p[0] > 150
+    private func pixel(_ line: Line, _ along: Int) -> UnsafePointer<UInt8> {
+        line.isDown ? bytes + along * stride + line.position * 4 : bytes + line.position * stride + along * 4
     }
 
-    func brightness(_ x: Int, _ y: Int) -> Int {
-        let p = bytes + y * stride + x * 4
-        return (Int(p[0]) + Int(p[1]) + Int(p[2])) / 3
+    /// 1 for magenta, 2 for yellow, 0 for anything else.
+    private func end(_ line: Line, _ along: Int) -> Int {
+        let p = pixel(line, along)
+        guard p[2] > 170 else { return 0 }
+        return p[1] < 110 && p[0] > 150 ? 1 : p[1] > 150 && p[0] < 90 ? 2 : 0
     }
 
-    /// Codes on one row of pixels, as (width, time).
-    func codes(row y: Int) -> [(width: Int, time: Int)] {
-        var marks: [(start: Int, end: Int)] = []
-        var x = 0
-        while x < width {
-            guard isMagenta(x, y) else { x += 1; continue }
-            let start = x
-            while x < width, isMagenta(x, y) { x += 1 }
-            if x - start >= 4 { marks.append((start, x)) }
+    /// Codes on one line, as (length, time).
+    func codes(_ line: Line) -> [(length: Int, time: Int)] {
+        guard line.position < (line.isDown ? width : height) else { return [] }
+        let length = line.isDown ? height : width
+        var ends: [(kind: Int, start: Int, end: Int)] = []
+        var i = 0
+        while i < length {
+            let kind = end(line, i)
+            guard kind != 0 else { i += 1; continue }
+            let start = i
+            while i < length, end(line, i) == kind { i += 1 }
+            if i - start >= 3 { ends.append((kind, start, i)) }
         }
         var found: [(Int, Int)] = []
-        for (left, right) in zip(marks, marks.dropFirst()) {
-            let cell = Double(right.start - left.end) / Double(columns - 2)
-            // Both end squares should be about as wide as the ones between them.
-            guard cell >= 4, abs(Double(left.end - left.start) - cell) < cell * 0.5, abs(Double(right.end - right.start) - cell) < cell * 0.5 else { continue }
+        for (first, last) in zip(ends, ends.dropFirst()) where first.kind != last.kind {
+            let cell = Double(last.start - first.end) / Double(columns - 2)
+            // Both ends should be about as long as the squares between them.
+            guard cell >= 3, abs(Double(first.end - first.start) - cell) < cell * 0.5, abs(Double(last.end - last.start) - cell) < cell * 0.5 else { continue }
             var code = 0, isClear = true
             for column in 0..<(columns - 2) {
-                let light = brightness(left.end + Int((Double(column) + 0.5) * cell), y)
+                let step = (Double(column) + 0.5) * cell
+                let p = pixel(line, first.kind == 1 ? first.end + Int(step) : last.start - 1 - Int(step))
+                let light = (Int(p[0]) + Int(p[1]) + Int(p[2])) / 3
                 if (95...160).contains(light) { isClear = false }
                 code = code << 1 | (light > 127 ? 1 : 0)
             }
-            let check = code & 1
-            code >>= 1
-            if isClear, code.nonzeroBitCount % 2 == check { found.append((right.end - left.start, plain(code))) }
+            let time = code >> checkBits
+            if isClear, checksum(time) == code & (1 << checkBits - 1) { found.append((last.end - first.start, plain(time))) }
         }
         return found
     }
 }
 
 final class Watcher: NSObject, SCStreamOutput, SCStreamDelegate {
-    private var originalRows: [Int] = [], copyRows: [Int] = [], copyWidth = 0
+    private var original: [Line] = [], copy: [Line] = [], copyLength = 0
     private var lastSearch = 0.0, begin = 0.0
     private var seen = 0, readable = 0, delays: [Int] = []
     private var lastCopy: Int?, lastChange = 0.0
@@ -184,11 +201,11 @@ final class Watcher: NSObject, SCStreamOutput, SCStreamDelegate {
         let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds
         if begin == 0 { (begin, lastChange) = (time, time) }
         seen += 1
-        if originalRows.isEmpty || copyRows.isEmpty, time - lastSearch > 0.25 { search(picture); lastSearch = time }
+        if copy.isEmpty, time - lastSearch > 0.25 { search(picture); lastSearch = time }
 
-        guard let now = vote(picture, originalRows, { $0 > self.copyWidth + 8 }) else { return }
-        guard let then = vote(picture, copyRows, { abs($0 - self.copyWidth) <= 8 }), now >= then, now - then < 60_000 else {
-            if time - lastChange > 1 { copyRows = [] }  // It may have moved.
+        guard let now = vote(picture, original, length: picture.width),
+              let then = vote(picture, copy, length: copyLength), now >= then, now - then < 60_000 else {
+            if time - lastChange > 1 { copy = [] }  // It may have moved.
             return
         }
         readable += 1
@@ -203,30 +220,37 @@ final class Watcher: NSObject, SCStreamOutput, SCStreamDelegate {
         lastCopy = then
     }
 
-    private func vote(_ picture: Picture, _ rows: [Int], _ fits: (Int) -> Bool) -> Int? {
+    /// Something may cover a few of the lines, so most of them have to agree.
+    private func vote(_ picture: Picture, _ lines: [Line], length: Int) -> Int? {
         var votes: [Int: Int] = [:]
-        for y in rows where y < picture.height { for code in picture.codes(row: y) where fits(code.width) { votes[code.time, default: 0] += 1 } }
-        guard let best = votes.max(by: { $0.value < $1.value }), best.value * 2 > rows.count else { return nil }
+        for line in lines { for code in picture.codes(line) where abs(code.length - length) <= 12 { votes[code.time, default: 0] += 1 } }
+        guard let best = votes.max(by: { $0.value < $1.value }), best.value * 2 > lines.count else { return nil }
         return best.key
     }
 
+    /// The longest code is the original, which spans the screen. The next is the app's copy, and any others are copies of that.
     private func search(_ picture: Picture) {
-        var rows: [Int: [Int]] = [:]
-        for y in Swift.stride(from: 0, to: picture.height, by: 2) { for code in picture.codes(row: y) { rows[code.width / 8, default: []].append(y) } }
-        let widths = rows.filter { $0.value.count >= 3 }.keys.sorted(by: >)
-        guard let original = widths.first else { return }
-        originalRows = middle(rows[original]!)
-        guard let copy = widths.first(where: { $0 < original - 2 }) else { return }
-        copyRows = middle(rows[copy]!)
-        copyWidth = copy * 8 + 4
+        var found: [Int: [Line]] = [:]
+        let lines = (0..<picture.height).map { Line(position: $0, isDown: false) } + (0..<picture.width).map { Line(position: $0, isDown: true) }
+        for line in lines { for code in picture.codes(line) { found[code.length, default: []].append(line) } }
+        original = edges(found.filter { $0.key > picture.width - 12 }.flatMap(\.value))
+        guard let length = found.filter({ $0.key <= picture.width - 12 && $0.value.count >= 3 }).keys.max() else { return }
+        copy = edges(found.filter { abs($0.key - length) <= 6 }.flatMap(\.value))
+        copyLength = length
     }
 
-    private func middle(_ rows: [Int]) -> [Int] { Array(rows.sorted().dropFirst(rows.count / 4).prefix(max(3, rows.count / 2)).prefix(7)) }
+    /// Lines near both sides of the code, because an app's own controls tend to sit in the middle.
+    private func edges(_ lines: [Line]) -> [Line] {
+        let sorted = Set(lines).sorted { $0.position < $1.position }
+        guard sorted.count > 8 else { return sorted }
+        let quarter = sorted.count / 4
+        return Array(sorted[1...min(quarter, 5)] + sorted[(sorted.count - 1 - min(quarter, 5))..<(sorted.count - 1)])
+    }
 
     func report(end: Double) -> String {
         let total = end - begin
         if end - lastChange > 0.1 { freezes.append((lastChange - begin, end - lastChange)) }
-        guard !delays.isEmpty else { return "no readable copy in \(seen) pictures (found the original: \(!originalRows.isEmpty))" }
+        guard !delays.isEmpty else { return "no readable copy in \(seen) pictures (found the original: \(!original.isEmpty))" }
         delays.sort()
         let long = freezes.filter { $0.length > 0.5 }.map { String(format: "%.1f s at %.1f s", $0.length, $0.start) }
         return String(format: "delay %d ms typical, %d to %d ms for most, %d ms worst; %.1f new pictures a second; frozen %.1f%% of the time, longest %.0f ms; %d of %d readable%@",

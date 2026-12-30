@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import Security
 import UIKit
 
@@ -66,6 +67,10 @@ final class StreamSession: Identifiable {
     /// False once the PC's software turns out not to support changing the bitrate during a stream.
     private var canChangeBitrate = true
     private var ticksInTrouble = 0
+    /// What the stream ran at before the connection got worse, on a PC that can't change the bitrate during a stream.
+    private var earlierKbps: Int?
+    private var lastClimb = -Double.infinity
+    private static let log = Logger(subsystem: "Nearside", category: "session")
     private var lastPackets = (video: UInt32(0), repaired: UInt32(0), bytes: UInt32(0))
     private var clockStart = ContinuousClock.now
     private var lostAt: ContinuousClock.Instant?
@@ -143,6 +148,11 @@ final class StreamSession: Identifiable {
     func switchToBetterMode() {
         guard let betterMode else { return }
         isMenuShown = false
+        if !canChangeBitrate, let earlierKbps {
+            controller = QualityController(start: earlierKbps, ceiling: controller.ceiling)
+            lastClimb = now
+            self.earlierKbps = nil
+        }
         rejoin(in: betterMode)
     }
 
@@ -156,6 +166,11 @@ final class StreamSession: Identifiable {
     private var isEnded: Bool { if case .ended = state { true } else { false } }
     private var now: Double { clockStart.duration(to: .now) / .seconds(1) }
 
+    /// Where the time goes when connecting. Says nothing about which PC or where it is.
+    private func note(_ step: String) {
+        Self.log.notice("\(step, privacy: .public) at \(Int(self.now * 1000), privacy: .public) ms")
+    }
+
     // MARK: Connecting
 
     /// `attempt` is nil the first time, and counts up after a lost connection.
@@ -163,6 +178,7 @@ final class StreamSession: Identifiable {
         do {
             let identity = try await ClientIdentity.load()
             let found = try await HostFinder.reach(host, identity: identity, usesVPN: network.usesVPN)
+            note("found the PC")
             guard found.info.isPaired else { throw HostConnection.Problem.notPaired }
             remember(found)
 
@@ -186,6 +202,7 @@ final class StreamSession: Identifiable {
                 sessionKeyID: Int32.random(in: 0...Int32.max), controllerMask: Gamepads.connectedMask,
                 surroundInfo: Int(ns_stereo_info))
             let sessionURL = try await found.connection.open(launch, resume: running == app.id)
+            note("game is open")
             try Task.checkCancellation()
 
             if attempt == nil { state = .connecting("Waiting for the picture") }
@@ -204,6 +221,7 @@ final class StreamSession: Identifiable {
                 sessionKeyID: launch.sessionKeyID, isRemote: network.usesVPN || network.kind != .wifi))
             try Task.checkCancellation()
             state = .streaming
+            note("connected at \(mode.description), \(controller.target) kbps")
             gamepads.introduceAll()
             stats.mode = mode
             stats.targetKbps = controller.target
@@ -243,6 +261,7 @@ final class StreamSession: Identifiable {
     }
 
     private func pictureArrived() {
+        note("picture")
         if let lostAt {
             stats.lastRecoveryMs = Int(lostAt.duration(to: .now) / .milliseconds(1))
             self.lostAt = nil
@@ -271,6 +290,7 @@ final class StreamSession: Identifiable {
 
     private func dropConnection() {
         guard state == .streaming else { return }
+        note("dropped the connection")
         state = .reconnecting(attempt: 0)
         lostAt = .now
         stats.reconnects += 1
@@ -279,6 +299,7 @@ final class StreamSession: Identifiable {
         engine = nil
         work = Task {
             await old?.stop()
+            note("old connection closed")
             guard !Task.isCancelled else { return }
             await self.connect(attempt: 0)
         }
@@ -390,12 +411,17 @@ final class StreamSession: Identifiable {
         let hasMoved = matchNetwork()
         if canChangeBitrate {
             if let target = controller.update(sample, now: now) ?? (hasMoved ? controller.target : nil) { apply(target) }
+        } else if hasMoved, controller.target < stats.targetKbps {
+            rejoin(in: StreamMode.best(for: controller.target, from: choices))
         } else {
             // Rejoining is the only way down, so be sure first.
             ticksInTrouble = sample.isStruggling ? ticksInTrouble + 1 : max(0, ticksInTrouble - 1)
-            if ticksInTrouble >= 3 * Self.ticksPerSecond, controller.update(sample, now: now) != nil {
+            let before = controller.target
+            if ticksInTrouble >= 3 * Self.ticksPerSecond, let target = controller.update(sample, now: now) {
                 ticksInTrouble = 0
-                rejoin(in: StreamMode.best(for: controller.target, from: choices))
+                // Going back up brought the trouble back, so aim for something in between next time.
+                earlierKbps = now - lastClimb < 60 ? (before + target) / 2 : before
+                rejoin(in: StreamMode.best(for: target, from: choices))
             }
         }
         return bytes
@@ -441,9 +467,10 @@ final class StreamSession: Identifiable {
 
     private func offerBetterMode(clearSeconds: Int) {
         guard store.settings.picksQuality else { return }
-        let best = StreamMode.best(for: controller.target, from: choices)
+        let goal = canChangeBitrate ? controller.target : max(earlierKbps ?? 0, controller.target)
+        let best = StreamMode.best(for: goal, from: choices)
         // Worth a short interruption only for a clear improvement.
-        let isSharper = clearSeconds >= 10 && best.comfortableKbps > mode.comfortableKbps * 3 / 2
+        let isSharper = clearSeconds >= 10 && (best.comfortableKbps > mode.comfortableKbps * 3 / 2 || goal > controller.target * 3 / 2)
         let isSmoother = best.comfortableKbps < mode.comfortableKbps / 3
         betterMode = isSharper || isSmoother ? best : nil
     }

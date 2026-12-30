@@ -145,7 +145,6 @@ final class StreamTests: RigTestCase {
         app.buttons["game-Desktop"].tap()
         let handle = app.buttons["Stream menu"]
         try require(handle.waitForExistence(timeout: 10))
-        XCUIDevice.shared.orientation = .landscapeLeft
         // Let the phone finish turning, or taps land in the wrong place.
         try await Task.sleep(for: .seconds(4))
         if showStats, !app.staticTexts["stats"].exists {

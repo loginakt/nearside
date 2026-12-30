@@ -25,8 +25,10 @@ enum HostFinder {
             if !addresses.contains(guess) { addresses.append(guess) }
         }
         return try await withThrowingTaskGroup(of: Found.self) { group in
-            for address in addresses {
+            // One lost packet can hold a connection up for seconds, so fresh tries follow until one gets through.
+            for (address, delay) in addresses.flatMap({ address in [0.0, 0.7, 1.5, 3].map { (address, $0) } }) {
                 group.addTask {
+                    try await Task.sleep(for: .seconds(delay))
                     let connection = HostConnection(
                         address: address, httpsPort: host.httpsPort, certificate: host.certificate, identity: identity)
                     return Found(connection: connection, info: try await connection.info())
