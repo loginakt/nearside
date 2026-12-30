@@ -64,6 +64,8 @@ final class StreamSession: Identifiable {
     private var work: Task<Void, Never>?
     private var ticker: Task<Void, Never>?
     private var bitrateRequest: Task<Void, Never>?
+    /// The newest bitrate the PC hasn't been asked for yet.
+    private var wantedKbps: Int?
     /// False once the PC's software turns out not to support changing the bitrate during a stream.
     private var canChangeBitrate = true
     private var ticksInTrouble = 0
@@ -173,12 +175,16 @@ final class StreamSession: Identifiable {
 
     // MARK: Connecting
 
-    /// `attempt` is nil the first time, and counts up after a lost connection.
-    private func connect(attempt: Int?) async {
+    /// `attempt` is nil the first time, and counts up after a lost connection. `old` is the connection this one replaces.
+    private func connect(attempt: Int?, replacing old: StreamEngine? = nil) async {
         do {
+            // Closing politely can take two seconds when nobody answers, so look for the PC meanwhile.
+            async let closed: Void? = old?.stop()
             let identity = try await ClientIdentity.load()
             let found = try await HostFinder.reach(host, identity: identity, usesVPN: network.usesVPN)
             note("found the PC")
+            _ = await closed
+            note("old connection closed")
             guard found.info.isPaired else { throw HostConnection.Problem.notPaired }
             remember(found)
 
@@ -191,6 +197,9 @@ final class StreamSession: Identifiable {
             }
             if attempt == nil { state = .connecting("Starting \(app.title)") }
 
+            _ = matchNetwork()
+            // Reconnecting anyway, so this is the moment to stop asking for more picture than the connection carries.
+            if attempt != nil, store.settings.picksQuality, let lighter = lighterMode { mode = lighter }
             let settings = store.settings
             let hdr = settings.hdr && app.supportsHDR && UIScreen.main.potentialEDRHeadroom > 1
             var key = [UInt8](repeating: 0, count: 16)
@@ -214,7 +223,6 @@ final class StreamSession: Identifiable {
                 }
             }
             self.engine = engine
-            _ = matchNetwork()
             try await engine.start(StreamEngine.Setup(
                 address: found.connection.address.host, info: found.info, sessionURL: sessionURL, mode: mode,
                 kbps: controller.target, hdr: hdr, allowsHEVC: true, sessionKey: launch.sessionKey,
@@ -226,6 +234,8 @@ final class StreamSession: Identifiable {
             stats.mode = mode
             stats.targetKbps = controller.target
             startTicking()
+            // Also finds out whether this PC can change it, while the connection is still good.
+            if store.settings.picksQuality, canChangeBitrate { apply(controller.target) }
         } catch is CancellationError {
             return
         } catch {
@@ -295,14 +305,11 @@ final class StreamSession: Identifiable {
         lostAt = .now
         stats.reconnects += 1
         ticker?.cancel()
+        bitrateRequest?.cancel()
+        wantedKbps = nil
         let old = engine
         engine = nil
-        work = Task {
-            await old?.stop()
-            note("old connection closed")
-            guard !Task.isCancelled else { return }
-            await self.connect(attempt: 0)
-        }
+        work = Task { await self.connect(attempt: 0, replacing: old) }
     }
 
     func enteredBackground() {
@@ -446,16 +453,28 @@ final class StreamSession: Identifiable {
     }
 
     private func apply(_ kbps: Int) {
-        // Only the newest value matters.
-        bitrateRequest?.cancel()
+        wantedKbps = kbps
+        // One request at a time. On a full connection each takes a while, and cancelling it to send a newer value
+        // would mean that none ever arrives.
+        guard bitrateRequest == nil else { return }
         bitrateRequest = Task {
-            do {
-                try await connection?.setBitrate(kbps)
-                stats.targetKbps = kbps
-            } catch HostConnection.Problem.http(404), HostReply.Problem.refused(code: 403, _) {
-                canChangeBitrate = false
-                controller = QualityController(start: stats.targetKbps, ceiling: controller.ceiling)
-            } catch {}
+            defer { bitrateRequest = nil }
+            while !Task.isCancelled, let next = wantedKbps {
+                wantedKbps = nil
+                do {
+                    try await connection?.setBitrate(next)
+                    stats.targetKbps = next
+                } catch HostConnection.Problem.http(404), HostReply.Problem.refused(code: 403, _) {
+                    note("this PC can't change the bitrate during a stream")
+                    canChangeBitrate = false
+                    wantedKbps = nil
+                    controller = QualityController(start: stats.targetKbps, ceiling: controller.ceiling)
+                } catch {
+                    note("a bitrate request got lost")
+                    if wantedKbps == nil { wantedKbps = next }
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
         }
     }
 
@@ -465,13 +484,18 @@ final class StreamSession: Identifiable {
         store.change(host.id) { $0.goodKbps[controllerNetwork.rawValue] = kbps }
     }
 
+    /// Set when the connection carries far less than the current picture needs.
+    private var lighterMode: StreamMode? {
+        let best = StreamMode.best(for: controller.target, from: choices)
+        return best.comfortableKbps < mode.comfortableKbps / 3 ? best : nil
+    }
+
     private func offerBetterMode(clearSeconds: Int) {
         guard store.settings.picksQuality else { return }
         let goal = canChangeBitrate ? controller.target : max(earlierKbps ?? 0, controller.target)
         let best = StreamMode.best(for: goal, from: choices)
         // Worth a short interruption only for a clear improvement.
         let isSharper = clearSeconds >= 10 && (best.comfortableKbps > mode.comfortableKbps * 3 / 2 || goal > controller.target * 3 / 2)
-        let isSmoother = best.comfortableKbps < mode.comfortableKbps / 3
-        betterMode = isSharper || isSmoother ? best : nil
+        betterMode = isSharper ? best : lighterMode
     }
 }
