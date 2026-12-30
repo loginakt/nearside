@@ -6,6 +6,7 @@ struct StreamScreen: View {
 
     @Environment(HostStore.self) private var store
     @Environment(\.scenePhase) private var phase
+    @State private var navigator = MenuNavigator()
 
     var body: some View {
         ZStack {
@@ -32,8 +33,18 @@ struct StreamScreen: View {
             }
         }
         .onChange(of: session.state) { _, state in
-            if state == .ended(nil) { close() }
+            switch state {
+            case .ended(nil): close()
+            case .ended: navigator.start { if $0 == .choose || $0 == .back { finish() } }
+            default: break
+            }
         }
+    }
+
+    /// Stops listening first, because the games list listens to the same controller next.
+    private func finish() {
+        navigator.stop()
+        close()
     }
 
     private var showsStats: Binding<Bool> {
@@ -60,7 +71,7 @@ struct StreamScreen: View {
         case .ended(let message?):
             VStack(spacing: 16) {
                 Text(message).multilineTextAlignment(.center).frame(maxWidth: 420).accessibilityIdentifier("ended")
-                Button("Close", action: close).buttonStyle(.borderedProminent).foregroundStyle(.black)
+                Button("Close", action: finish).buttonStyle(.borderedProminent).foregroundStyle(.black)
             }
             .padding(24)
             .background(.ultraThinMaterial, in: .rect(cornerRadius: 20))
@@ -85,36 +96,63 @@ struct StreamScreen: View {
 private struct StreamMenu: View {
     let session: StreamSession
     @Binding var showsStats: Bool
+    /// The row a controller is on.
+    @State private var selection: Int? = Gamepads.connectedMask == 0 ? nil : 0
+
+    private struct Row {
+        let title: String
+        let icon: String
+        var role: ButtonRole?
+        let action: () -> Void
+    }
 
     var body: some View {
         ZStack {
             Color.black.opacity(0.45).onTapGesture { session.isMenuShown = false }
             VStack(spacing: 10) {
-                if let better = session.betterMode {
-                    row("Switch to \(better.description)", icon: "sparkles.tv") { session.switchToBetterMode() }
+                ForEach(Array(rows.enumerated()), id: \.element.title) { index, row in
+                    Button(role: row.role, action: row.action) {
+                        Label(row.title, systemImage: row.icon).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .overlay { if index == selection { Capsule().strokeBorder(Theme.accent, lineWidth: 2) } }
                 }
-                row(session.isKeyboardShown ? "Hide keyboard" : "Keyboard", icon: "keyboard") {
-                    session.isKeyboardShown.toggle()
-                    session.isMenuShown = false
-                }
-                row(showsStats ? "Hide stats" : "Stats", icon: "chart.xyaxis.line") {
-                    showsStats.toggle()
-                    session.isMenuShown = false
-                }
-                row("Leave, keep game running", icon: "rectangle.portrait.and.arrow.right") { session.leave() }
-                row("Close game on PC", icon: "xmark.circle", role: .destructive) { session.leave(quitGame: true) }
             }
             .padding(16)
             .frame(maxWidth: 340)
             .background(.ultraThinMaterial, in: .rect(cornerRadius: 24))
         }
+        .onAppear { session.onMenuMove = handle }
+        .onDisappear { session.onMenuMove = nil }
     }
 
-    private func row(_ title: String, icon: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
-        Button(role: role, action: action) {
-            Label(title, systemImage: icon).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+    private var rows: [Row] {
+        var rows = [
+            Row(title: session.isKeyboardShown ? "Hide keyboard" : "Keyboard", icon: "keyboard") {
+                session.isKeyboardShown.toggle()
+                session.isMenuShown = false
+            },
+            Row(title: showsStats ? "Hide stats" : "Stats", icon: "chart.xyaxis.line") {
+                showsStats.toggle()
+                session.isMenuShown = false
+            },
+            Row(title: "Leave, keep game running", icon: "rectangle.portrait.and.arrow.right") { session.leave() },
+            Row(title: "Close game on PC", icon: "xmark.circle", role: .destructive) { session.leave(quitGame: true) },
+        ]
+        if let better = session.betterMode {
+            rows.insert(Row(title: "Switch to \(better.description)", icon: "sparkles.tv") { session.switchToBetterMode() }, at: 0)
         }
-        .buttonStyle(.bordered)
+        return rows
+    }
+
+    private func handle(_ move: MenuNavigator.Move) {
+        let rows = rows
+        switch move {
+        case .next: selection = min((selection ?? -1) + 1, rows.count - 1)
+        case .previous: selection = max((selection ?? 1) - 1, 0)
+        case .choose: if let selection, rows.indices.contains(selection) { rows[selection].action() }
+        case .back: session.isMenuShown = false
+        }
     }
 }
 

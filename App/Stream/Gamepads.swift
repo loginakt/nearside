@@ -7,10 +7,13 @@ import GameController
 final class Gamepads: @unchecked Sendable {
     /// Menu, View and both shoulder buttons together open the app's own menu.
     var onMenuShortcut: (@Sendable () -> Void)?
+    /// What a controller asks for while that menu is open. The game sees none of it.
+    var onMenuMove: (@Sendable (MenuNavigator.Move) -> Void)?
 
     private let queue = DispatchQueue(label: "nearside.gamepads", qos: .userInteractive)
     private var pads: [UInt8: Pad] = [:]
     private var observers: [NSObjectProtocol] = []
+    private var isMenuOpen = false
 
     static var connectedMask: Int {
         let count = min(GCController.controllers().filter { $0.extendedGamepad != nil }.count, 16)
@@ -42,7 +45,33 @@ final class Gamepads: @unchecked Sendable {
         }
     }
 
-    /// Lets go of every button, for when the app's menu opens or the stream loses focus.
+    /// Introduces every controller. Each new connection needs this, because the PC starts out knowing none of them.
+    func introduceAll() {
+        queue.async { [self] in
+            for pad in pads.values {
+                pad.announce(mask: mask)
+                // Whatever was held before a reconnect still is.
+                if !isMenuOpen { pad.send(mask: mask) }
+            }
+        }
+    }
+
+    func sendBatteries() {
+        queue.async { self.pads.values.forEach { $0.sendBattery() } }
+    }
+
+    func setMenu(open: Bool) {
+        queue.async { [self] in
+            isMenuOpen = open
+            for pad in pads.values {
+                pad.send(released: true, mask: mask)
+                // The press that closes the menu shouldn't also reach the game.
+                pad.waitsForRelease = true
+            }
+        }
+    }
+
+    /// Lets go of every button, for when the stream loses focus.
     func releaseAll() {
         queue.async { self.pads.values.forEach { $0.send(released: true, mask: self.mask) } }
     }
@@ -75,6 +104,10 @@ final class Gamepads: @unchecked Sendable {
         pad.announce(mask: mask)
         gamepad.valueChangedHandler = { [weak self, weak pad] _, _ in
             guard let self, let pad else { return }
+            if self.isMenuOpen {
+                if let move = pad.menuMove() { self.onMenuMove?(move) }
+                return
+            }
             pad.send(mask: self.mask)
             if pad.menuShortcutPressed {
                 pad.send(released: true, mask: self.mask)
@@ -99,6 +132,8 @@ private final class Pad {
     private var touches: [Bool] = [false, false]
     private var lastBattery: (state: UInt8, percent: UInt8)?
     private(set) var menuShortcutPressed = false
+    var waitsForRelease = false
+    private var lastMove: MenuNavigator.Move?
 
     init(_ controller: GCController, id: UInt8) {
         self.controller = controller
@@ -145,6 +180,7 @@ private final class Pad {
         default: type = controller.productCategory.contains("Switch") ? LI_CTYPE_NINTENDO : LI_CTYPE_UNKNOWN
         }
         LiSendControllerArrivalEvent(id, mask, UInt8(type), UInt32(buttons), UInt16(abilities))
+        lastBattery = nil
         sendBattery()
     }
 
@@ -172,6 +208,10 @@ private final class Pad {
         let extra = controller.physicalInputProfile.buttons
         for (name, flag) in Self.extraButtons where extra[name]?.isPressed == true { flags |= flag }
 
+        if waitsForRelease {
+            guard flags == 0 else { return }
+            waitsForRelease = false
+        }
         let shortcut = PLAY_FLAG | BACK_FLAG | LB_FLAG | RB_FLAG
         menuShortcutPressed = flags & shortcut == shortcut
 
@@ -180,6 +220,17 @@ private final class Pad {
             Self.axis(pad.leftThumbstick.xAxis), Self.axis(pad.leftThumbstick.yAxis),
             Self.axis(pad.rightThumbstick.xAxis), Self.axis(pad.rightThumbstick.yAxis))
         sendTouchpad()
+    }
+
+    /// Returns each press once, however long it is held.
+    func menuMove() -> MenuNavigator.Move? {
+        guard let pad = controller.extendedGamepad else { return nil }
+        let stick = pad.leftThumbstick.yAxis.value
+        let move: MenuNavigator.Move? = if pad.buttonA.isPressed { .choose } else if pad.buttonB.isPressed { .back }
+            else if pad.dpad.down.isPressed || stick < -0.6 { .next } else if pad.dpad.up.isPressed || stick > 0.6 { .previous }
+            else { nil }
+        defer { lastMove = move }
+        return move == lastMove ? nil : move
     }
 
     private static func trigger(_ button: GCControllerButtonInput) -> UInt8 { UInt8(min(max(button.value, 0), 1) * 255) }

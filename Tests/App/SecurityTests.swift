@@ -70,6 +70,12 @@ final class SecurityTests: XCTestCase {
         store.update(SavedHost(id: UUID(), name: "PC", addresses: [HostAddress(host: "10.0.0.2")], httpsPort: 47984, certificate: Data([1])))
         XCTAssertEqual(HostStore(url: url).hosts, store.hosts)
 
+        // Settings from another version of the app must not lose the paired PCs.
+        var file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        file["settings"] = ["fromAnotherVersion": true]
+        try JSONSerialization.data(withJSONObject: file).write(to: url)
+        XCTAssertEqual(HostStore(url: url).hosts, store.hosts)
+
         // A damaged file loses the list but not the app.
         try Data("{ not json".utf8).write(to: url)
         XCTAssertTrue(HostStore(url: url).hosts.isEmpty)

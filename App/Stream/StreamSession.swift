@@ -43,7 +43,9 @@ final class StreamSession: Identifiable {
     /// Set when another picture size would suit the connection better than the one it started with.
     private(set) var betterMode: StreamMode?
     var isKeyboardShown = false
-    var isMenuShown = false { didSet { if isMenuShown { gamepads.releaseAll() } } }
+    var isMenuShown = false { didSet { if isMenuShown != oldValue { gamepads.setMenu(open: isMenuShown) } } }
+    /// Set by the menu while it is open.
+    @ObservationIgnored var onMenuMove: ((MenuNavigator.Move) -> Void)?
 
     private var host: SavedHost
     private let store: HostStore
@@ -56,6 +58,7 @@ final class StreamSession: Identifiable {
     private var engine: StreamEngine?
     private var connection: HostConnection?
     private var controller: QualityController
+    private var controllerNetwork: NetworkWatcher.Kind
     private var mode: StreamMode
     private var work: Task<Void, Never>?
     private var ticker: Task<Void, Never>?
@@ -79,16 +82,31 @@ final class StreamSession: Identifiable {
         choices = StreamMode.choices(
             screenWidth: Int(size.width), screenHeight: Int(size.height), maxFPS: max(60, screen.maximumFramesPerSecond))
 
-        let ceiling = (network.kind == .mobile ? settings.maxMbpsOnMobile : settings.maxMbps) * 1000
-        let start = settings.picksQuality
-            ? host.goodKbps[network.kind.rawValue] ?? (network.kind == .wifi && !network.usesVPN ? 20_000 : 8_000)
-            : settings.manualMbps * 1000
-        controller = QualityController(start: start, ceiling: settings.picksQuality ? ceiling : max(start, 1000))
-        let mode = settings.picksQuality ? StreamMode.best(for: start, from: choices) : settings.manualMode ?? choices[0]
+        controllerNetwork = network.kind
+        let controller = Self.controller(settings: settings, host: host, network: network)
+        self.controller = controller
+        let mode = settings.picksQuality ? StreamMode.best(for: controller.target, from: choices) : settings.manualMode ?? choices[0]
         self.mode = mode
         stats = Stats(mode: mode)
         stats.targetKbps = controller.target
         video.evensOutMotion = settings.evensOutMotion
+    }
+
+    /// Starts from what last ran well on this kind of connection.
+    private static func controller(settings: Settings, host: SavedHost, network: NetworkWatcher) -> QualityController {
+        guard settings.picksQuality else {
+            return QualityController(start: settings.manualMbps * 1000, ceiling: settings.manualMbps * 1000)
+        }
+        let usual = host.goodKbps[network.kind.rawValue] ?? (network.kind == .wifi && !network.usesVPN ? 20_000 : 8_000)
+        return QualityController(start: usual, ceiling: (network.kind == .mobile ? settings.maxMbpsOnMobile : settings.maxMbps) * 1000)
+    }
+
+    /// Moving between Wi-Fi and mobile data changes the limit and what to expect, even when the stream survives the move.
+    private func matchNetwork() -> Bool {
+        guard store.settings.picksQuality, network.kind != controllerNetwork, network.kind != .other else { return false }
+        controllerNetwork = network.kind
+        controller = Self.controller(settings: store.settings, host: store.host(host.id) ?? host, network: network)
+        return true
     }
 
     // MARK: Starting and leaving
@@ -97,6 +115,7 @@ final class StreamSession: Identifiable {
         UIApplication.shared.isIdleTimerDisabled = true
         clockStart = .now
         gamepads.onMenuShortcut = { [weak self] in Task { @MainActor in self?.isMenuShown = true } }
+        gamepads.onMenuMove = { [weak self] move in Task { @MainActor in self?.onMenuMove?(move) } }
         gamepads.start()
         sound.start()
         video.onFirstFrame = { [weak self] in Task { @MainActor in self?.pictureArrived() } }
@@ -178,12 +197,14 @@ final class StreamSession: Identifiable {
                 }
             }
             self.engine = engine
+            _ = matchNetwork()
             try await engine.start(StreamEngine.Setup(
                 address: found.connection.address.host, info: found.info, sessionURL: sessionURL, mode: mode,
                 kbps: controller.target, hdr: hdr, allowsHEVC: true, sessionKey: launch.sessionKey,
                 sessionKeyID: launch.sessionKeyID, isRemote: network.usesVPN || network.kind != .wifi))
             try Task.checkCancellation()
             state = .streaming
+            gamepads.introduceAll()
             stats.mode = mode
             stats.targetKbps = controller.target
             startTicking()
@@ -337,7 +358,10 @@ final class StreamSession: Identifiable {
                 tick += 1
                 guard tick % Self.ticksPerSecond == 0 else { continue }
                 self.show(second, bytes: bytes)
-                clearSeconds = second.lost == 0 && second.received > 0 ? clearSeconds + 1 : 0
+                clearSeconds = second.lost == 0 && second.received > 0 && second.networkQueueMs < 25 ? clearSeconds + 1 : 0
+                // Not the last value, which may be from walking out of range.
+                if clearSeconds % 10 == 9, self.store.settings.picksQuality { self.rememberQuality() }
+                if tick % (60 * Self.ticksPerSecond) == 0 { gamepads.sendBatteries() }
                 self.offerBetterMode(clearSeconds: clearSeconds)
                 (second, bytes) = (VideoRenderer.Counters(), 0)
             }
@@ -363,8 +387,9 @@ final class StreamSession: Identifiable {
             packetsRepaired: Int(picture.packetCountFecRecovered &- lastPackets.repaired), queuedMs: counters.networkQueueMs)
         lastPackets = (picture.packetCountVideo, picture.packetCountFecRecovered, picture.byteCountReceived)
         guard store.settings.picksQuality else { return bytes }
+        let hasMoved = matchNetwork()
         if canChangeBitrate {
-            if let target = controller.update(sample, now: now) { apply(target) }
+            if let target = controller.update(sample, now: now) ?? (hasMoved ? controller.target : nil) { apply(target) }
         } else {
             // Rejoining is the only way down, so be sure first.
             ticksInTrouble = sample.isStruggling ? ticksInTrouble + 1 : max(0, ticksInTrouble - 1)
@@ -401,12 +426,17 @@ final class StreamSession: Identifiable {
             do {
                 try await connection?.setBitrate(kbps)
                 stats.targetKbps = kbps
-                if kbps >= 2_000 { store.change(host.id) { $0.goodKbps[network.kind.rawValue] = kbps } }
             } catch HostConnection.Problem.http(404), HostReply.Problem.refused(code: 403, _) {
                 canChangeBitrate = false
                 controller = QualityController(start: stats.targetKbps, ceiling: controller.ceiling)
             } catch {}
         }
+    }
+
+    private func rememberQuality() {
+        let kbps = controller.target
+        guard kbps >= 2_000, store.host(host.id)?.goodKbps[controllerNetwork.rawValue] != kbps else { return }
+        store.change(host.id) { $0.goodKbps[controllerNetwork.rawValue] = kbps }
     }
 
     private func offerBetterMode(clearSeconds: Int) {

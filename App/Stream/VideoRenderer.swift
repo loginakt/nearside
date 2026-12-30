@@ -81,6 +81,8 @@ final class VideoRenderer: @unchecked Sendable {
         parameterSets = []
         lastFrameNumber = nil
         lastArrival = nil
+        // The PC's clock starts again with every connection.
+        lock.withLock { queueMeter = QueueMeter() }
         return 0
     }
 

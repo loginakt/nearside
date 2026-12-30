@@ -9,6 +9,7 @@ struct GamesView: View {
 
     @Environment(HostStore.self) private var store
     @Environment(NetworkWatcher.self) private var network
+    @Environment(\.dismiss) private var dismiss
     @State private var apps: [HostApp] = []
     @State private var art: [Int: UIImage] = [:]
     @State private var runningID: Int?
@@ -93,12 +94,19 @@ struct GamesView: View {
     }
 
     private func handle(_ move: MenuNavigator.Move) {
+        // Closing a game can lose progress, so that answer has to be a deliberate touch.
+        if toReplace != nil {
+            if move == .back { toReplace = nil }
+            return
+        }
+        if move == .back { return dismiss() }
         guard !apps.isEmpty else { return }
         let index = apps.firstIndex { $0.id == selection }
         switch move {
         case .next: selection = apps[min((index ?? -1) + 1, apps.count - 1)].id
         case .previous: selection = apps[max((index ?? 1) - 1, 0)].id
         case .choose: if let index { choose(apps[index]) }
+        case .back: break
         }
     }
 }
@@ -135,10 +143,10 @@ private struct GameCard: View {
     }
 }
 
-/// Lets a controller pick a game, since iPhone doesn't move focus with one by itself.
+/// Lets a controller work the app's own screens, since iPhone doesn't move focus with one by itself.
 @MainActor
 final class MenuNavigator {
-    enum Move { case next, previous, choose }
+    enum Move { case next, previous, choose, back }
     private var observer: NSObjectProtocol?
     private var handler: ((Move) -> Void)?
 
@@ -158,6 +166,7 @@ final class MenuNavigator {
         for pad in GCController.controllers().compactMap(\.extendedGamepad) {
             pad.dpad.valueChangedHandler = nil
             pad.buttonA.pressedChangedHandler = nil
+            pad.buttonB.pressedChangedHandler = nil
         }
     }
 
@@ -170,6 +179,9 @@ final class MenuNavigator {
         }
         pad.buttonA.pressedChangedHandler = { [weak self] _, _, pressed in
             if pressed { Task { @MainActor in self?.handler?(.choose) } }
+        }
+        pad.buttonB.pressedChangedHandler = { [weak self] _, _, pressed in
+            if pressed { Task { @MainActor in self?.handler?(.back) } }
         }
     }
 }

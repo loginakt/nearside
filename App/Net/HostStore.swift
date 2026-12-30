@@ -40,6 +40,18 @@ final class HostStore {
     private struct File: Codable {
         var hosts: [SavedHost]
         var settings: Settings
+
+        init(hosts: [SavedHost], settings: Settings) {
+            self.hosts = hosts
+            self.settings = settings
+        }
+
+        /// Settings written by another version of the app may not fit this one. That must not cost anyone their paired PCs.
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            hosts = try values.decode([SavedHost].self, forKey: .hosts)
+            settings = (try? values.decode(Settings.self, forKey: .settings)) ?? Settings()
+        }
     }
 
     private let url: URL
