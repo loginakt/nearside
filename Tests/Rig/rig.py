@@ -11,12 +11,14 @@ import secrets
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
 
 FOLDER = sys.argv[1]
 SUNSHINE = sys.argv[2]
+TIMECODE = sys.argv[3]
 USER, PASSWORD = "test", secrets.token_urlsafe(16)  # New on every run, and gone with the machine.
 PORTS = "47984:48010"
 host = None
@@ -93,10 +95,28 @@ def app_usage():
     """Memory in MB and CPU in percent of the app being tested."""
     lines = subprocess.run(["ps", "-axo", "rss=,%cpu=,command="], capture_output=True, text=True).stdout.splitlines()
     for line in lines:
-        if "/Nearside.app/Nearside" in line:
-            rss, cpu, _ = line.split(None, 2)
+        rss, cpu, command = line.split(None, 2)
+        if "/Containers/Bundle/Application/" in command and "Runner" not in command and "PlugIns" not in command:
             return f"{int(rss) // 1024} {cpu}"
     return "0 0"
+
+
+def watch(seconds):
+    done = subprocess.run([TIMECODE, "watch", str(seconds)], capture_output=True, text=True, timeout=seconds + 60)
+    return done.stdout.strip() or done.stderr.strip()[-500:]
+
+
+def outage(seconds, watching):
+    """Cuts the connection three seconds in, and restores it."""
+    result = []
+    watcher = threading.Thread(target=lambda: result.append(watch(watching)))
+    watcher.start()
+    time.sleep(3)
+    network(loss=1)
+    time.sleep(seconds)
+    network()
+    watcher.join()
+    return result[0] if result else "no result"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -110,6 +130,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply = enter_pin(options["pin"])
             elif url.path == "/host":
                 reply = start_host() if options["run"] == "1" else stop_host()
+            elif url.path == "/watch":
+                reply = watch(int(options["seconds"]))
+            elif url.path == "/outage":
+                reply = outage(float(options["seconds"]), int(options["watch"]))
             elif url.path == "/usage":
                 reply = app_usage()
             elif url.path == "/picture":
@@ -136,4 +160,5 @@ with open(os.path.join(FOLDER, "apps.json"), "w") as file:
     json.dump({"env": {}, "apps": [{"name": "Desktop"}, {"name": "Second game"}]}, file)
 subprocess.run([SUNSHINE, os.path.join(FOLDER, "sunshine.conf"), "--creds", USER, PASSWORD], capture_output=True, timeout=60)
 print(start_host(), flush=True)
+subprocess.Popen([TIMECODE, "show"])
 http.server.ThreadingHTTPServer(("127.0.0.1", 9900), Handler).serve_forever()

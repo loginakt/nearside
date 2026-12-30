@@ -2,23 +2,13 @@ import XCTest
 
 /// Streams from a real host on the test Mac while its connection is made worse in every way that matters
 /// away from home. Needs Tests/Rig/rig.py, so it only runs where RIG is set.
-@MainActor
-final class StreamTests: XCTestCase {
+final class StreamTests: RigTestCase {
     private let app = XCUIApplication()
 
     struct Reading {
         var shown = 0, received = 0.0, target = 0.0, roundTrip = 0, queue = 0.0, worstQueue = 0.0, gap = 0.0
         var lost = 0, frames = 0, soundGaps = 0, startMs = 0, reconnects = 0, recoveryMs = 0
         var mode = ""
-    }
-
-    override func setUp() async throws {
-        try XCTSkipIf(ProcessInfo.processInfo.environment["RIG"] == nil, "Needs the test rig")
-        _ = try await rig("net")
-    }
-
-    override func tearDown() async throws {
-        if ProcessInfo.processInfo.environment["RIG"] != nil { _ = try await rig("net") }
     }
 
     // MARK: Tests
@@ -58,6 +48,14 @@ final class StreamTests: XCTestCase {
         try require(app.buttons["game-Desktop"].waitForExistence(timeout: 10))
     }
 
+    /// The same sequence every app in CompareTests goes through.
+    func testFromOutside() async throws {
+        app.launch()
+        try await pairIfNeeded()
+        try await startStream(showStats: false)
+        try await measureFromOutside("Nearside")
+    }
+
     /// Starting and leaving over and over finds leaks, races and crashes.
     func testStartAndLeave() async throws {
         app.launch()
@@ -66,7 +64,7 @@ final class StreamTests: XCTestCase {
         let rounds = Int(ProcessInfo.processInfo.environment["ROUNDS"] ?? "") ?? 25
         let first = try await rig("usage")
         for round in 0..<rounds {
-            try await startStream(showStats: round == 0)
+            try await startStream(showStats: true)
             times.append(try reading().startMs)
             if round % 5 == 4 {
                 XCUIDevice.shared.press(.home)
@@ -138,6 +136,7 @@ final class StreamTests: XCTestCase {
             keepPicture("menu")
             app.buttons["Stats"].tap()
         }
+        guard showStats else { return try await Task.sleep(for: .seconds(8)) }
         _ = try await waitForPicture(after: Reading(), timeout: 40)
     }
 
@@ -182,15 +181,6 @@ final class StreamTests: XCTestCase {
 
     // MARK: Tools
 
-    struct Failure: Error, CustomStringConvertible {
-        let description: String
-        init(_ text: String) { description = text }
-    }
-
-    private func require(_ condition: Bool, _ message: String = "Something expected didn't appear", line: Int = #line) throws {
-        if !condition { throw Failure("\(message), line \(line)") }
-    }
-
     private func reading() throws -> Reading {
         let text = app.staticTexts["stats"].label
         func numbers(_ pattern: String) throws -> [Double] {
@@ -212,20 +202,4 @@ final class StreamTests: XCTestCase {
         return result
     }
 
-    private func rig(_ request: String) async throws -> String {
-        let url = URL(string: "http://127.0.0.1:9900/" + request)!
-        let (data, response) = try await URLSession.shared.data(from: url)
-        let text = String(decoding: data, as: UTF8.self)
-        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, text)
-        return text
-    }
-
-    private func log(_ text: String) { print("RESULT \(text)") }
-
-    private func keepPicture(_ name: String) {
-        let picture = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        picture.name = name
-        picture.lifetime = .keepAlways
-        add(picture)
-    }
 }

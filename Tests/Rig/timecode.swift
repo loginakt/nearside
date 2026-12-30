@@ -1,9 +1,10 @@
 // Measures the whole delay from the PC's screen to the streaming app's picture, without asking the app.
 //
 //   timecode show            Draws the time as a row of black and white squares, at the top of this Mac's screen.
-//   timecode read <pictures> Finds that row, and the app's smaller copy of it, in screenshots of the same screen.
+//   timecode watch <seconds> Records the same screen, and finds that row and the app's smaller copy of it in every picture.
 //                            The copy shows an earlier time. The difference is the delay.
 import AppKit
+import ScreenCaptureKit
 
 let bits = 20
 let columns = bits + 3  // Magenta, the time, a check square, magenta.
@@ -63,31 +64,20 @@ func show() {
     app.run()
 }
 
-// MARK: Reading
+// MARK: Watching
 
 struct Picture {
-    let width: Int, height: Int
-    private let bytes: [UInt8]
-
-    init?(path: String) {
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
-        (width, height) = (image.width, image.height)
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        let context = CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        bytes = pixels
-    }
+    let width: Int, height: Int, stride: Int
+    let bytes: UnsafePointer<UInt8>  // Blue, green, red, unused.
 
     func isMagenta(_ x: Int, _ y: Int) -> Bool {
-        let i = (y * width + x) * 4
-        return bytes[i] > 150 && bytes[i + 1] < 110 && bytes[i + 2] > 150
+        let p = bytes + y * stride + x * 4
+        return p[2] > 150 && p[1] < 110 && p[0] > 150
     }
 
     func brightness(_ x: Int, _ y: Int) -> Int {
-        let i = (y * width + x) * 4
-        return (Int(bytes[i]) + Int(bytes[i + 1]) + Int(bytes[i + 2])) / 3
+        let p = bytes + y * stride + x * 4
+        return (Int(p[0]) + Int(p[1]) + Int(p[2])) / 3
     }
 
     /// Codes on one row of pixels, as (width, time).
@@ -102,14 +92,13 @@ struct Picture {
         }
         var found: [(Int, Int)] = []
         for (left, right) in zip(marks, marks.dropFirst()) {
-            let inside = Double(right.start - left.end)
-            let cell = inside / Double(columns - 2)
+            let cell = Double(right.start - left.end) / Double(columns - 2)
             // Both end squares should be about as wide as the ones between them.
             guard cell >= 4, abs(Double(left.end - left.start) - cell) < cell * 0.5, abs(Double(right.end - right.start) - cell) < cell * 0.5 else { continue }
             var code = 0, isClear = true
             for column in 0..<(columns - 2) {
                 let light = brightness(left.end + Int((Double(column) + 0.5) * cell), y)
-                if (90...165).contains(light) { isClear = false }
+                if (95...160).contains(light) { isClear = false }
                 code = code << 1 | (light > 127 ? 1 : 0)
             }
             let check = code & 1
@@ -120,31 +109,95 @@ struct Picture {
     }
 }
 
-func read(_ paths: [String]) {
-    var delays: [Int] = [], unread = 0, still = 0
-    var lastCopy: Int?
-    for path in paths {
-        guard let picture = Picture(path: path) else { unread += 1; continue }
-        // Votes across rows, so a row caught between two updates is outnumbered.
-        var votes: [Int: [Int: Int]] = [:]  // Width to nearest 8, then time, then rows.
-        for y in stride(from: 0, to: picture.height, by: 2) {
-            for code in picture.codes(row: y) { votes[code.width / 8, default: [:]][code.time, default: 0] += 1 }
+final class Watcher: NSObject, SCStreamOutput, SCStreamDelegate {
+    private var originalRows: [Int] = [], copyRows: [Int] = [], copyWidth = 0
+    private var lastSearch = 0.0, begin = 0.0
+    private var seen = 0, readable = 0, delays: [Int] = []
+    private var lastCopy: Int?, lastChange = 0.0
+    private var changes = 0, freezes: [(start: Double, length: Double)] = []
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard let buffer = sample.imageBuffer else { return }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let picture = Picture(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer), stride: CVPixelBufferGetBytesPerRow(buffer),
+                              bytes: UnsafePointer(CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)))
+        let time = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+        if begin == 0 { (begin, lastChange) = (time, time) }
+        seen += 1
+        if originalRows.isEmpty || copyRows.isEmpty, time - lastSearch > 0.25 { search(picture); lastSearch = time }
+
+        guard let now = vote(picture, originalRows, { $0 > self.copyWidth + 8 }) else { return }
+        guard let then = vote(picture, copyRows, { abs($0 - self.copyWidth) <= 8 }), now >= then, now - then < 60_000 else {
+            if time - lastChange > 1 { copyRows = [] }  // It may have moved.
+            return
         }
-        let widths = votes.filter { $0.value.values.max()! >= 2 }.keys.sorted(by: >)
-        guard let original = widths.first, let copy = widths.first(where: { $0 < original - 2 }),
-              let now = votes[original]!.max(by: { $0.value < $1.value })?.key,
-              let then = votes[copy]!.max(by: { $0.value < $1.value })?.key, now >= then, now - then < 5000 else { unread += 1; continue }
-        if lastCopy == then { still += 1 }
+        readable += 1
+        if let last = lastCopy, then != last {
+            changes += 1
+            if time - lastChange > 0.1 { freezes.append((lastChange - begin, time - lastChange)) }
+            lastChange = time
+            delays.append(now - then)
+        } else if lastCopy == nil {
+            lastChange = time
+        }
         lastCopy = then
-        delays.append(now - then)
     }
-    delays.sort()
-    guard !delays.isEmpty else { return print("RESULT delay: no readable pictures out of \(paths.count)") }
-    print("RESULT delay from screen to screen: \(delays[delays.count / 2]) ms typical, \(delays[delays.count / 10]) to \(delays[delays.count * 9 / 10]) ms for most, \(delays.last!) ms worst, from \(delays.count) pictures (\(unread) unreadable, \(still) unchanged)")
+
+    private func vote(_ picture: Picture, _ rows: [Int], _ fits: (Int) -> Bool) -> Int? {
+        var votes: [Int: Int] = [:]
+        for y in rows where y < picture.height { for code in picture.codes(row: y) where fits(code.width) { votes[code.time, default: 0] += 1 } }
+        guard let best = votes.max(by: { $0.value < $1.value }), best.value * 2 > rows.count else { return nil }
+        return best.key
+    }
+
+    private func search(_ picture: Picture) {
+        var rows: [Int: [Int]] = [:]
+        for y in Swift.stride(from: 0, to: picture.height, by: 2) { for code in picture.codes(row: y) { rows[code.width / 8, default: []].append(y) } }
+        let widths = rows.filter { $0.value.count >= 3 }.keys.sorted(by: >)
+        guard let original = widths.first else { return }
+        originalRows = middle(rows[original]!)
+        guard let copy = widths.first(where: { $0 < original - 2 }) else { return }
+        copyRows = middle(rows[copy]!)
+        copyWidth = copy * 8 + 4
+    }
+
+    private func middle(_ rows: [Int]) -> [Int] { Array(rows.sorted().dropFirst(rows.count / 4).prefix(max(3, rows.count / 2)).prefix(7)) }
+
+    func report(end: Double) -> String {
+        let total = end - begin
+        if end - lastChange > 0.1 { freezes.append((lastChange - begin, end - lastChange)) }
+        guard !delays.isEmpty else { return "no readable copy in \(seen) pictures (found the original: \(!originalRows.isEmpty))" }
+        delays.sort()
+        let long = freezes.filter { $0.length > 0.5 }.map { String(format: "%.1f s at %.1f s", $0.length, $0.start) }
+        return String(format: "delay %d ms typical, %d to %d ms for most, %d ms worst; %.1f new pictures a second; frozen %.1f%% of the time, longest %.0f ms; %d of %d readable%@",
+                      delays[delays.count / 2], delays[delays.count / 10], delays[delays.count * 9 / 10], delays.last!, Double(changes) / total,
+                      100 * freezes.reduce(0) { $0 + $1.length } / total, 1000 * (freezes.map(\.length).max() ?? 0), readable, seen,
+                      long.isEmpty ? "" : "; long freezes: " + long.joined(separator: ", "))
+    }
+}
+
+func watch(seconds: Double) async throws {
+    let content = try await SCShareableContent.current
+    let configuration = SCStreamConfiguration()
+    configuration.width = content.displays[0].width
+    configuration.height = content.displays[0].height
+    configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+    configuration.pixelFormat = kCVPixelFormatType_32BGRA
+    configuration.showsCursor = false
+    let watcher = Watcher()
+    let queue = DispatchQueue(label: "watch", qos: .userInteractive)
+    let stream = SCStream(filter: SCContentFilter(display: content.displays[0], excludingWindows: []), configuration: configuration, delegate: watcher)
+    try stream.addStreamOutput(watcher, type: .screen, sampleHandlerQueue: queue)
+    try await stream.startCapture()
+    try await Task.sleep(for: .seconds(seconds))
+    let end = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+    print(queue.sync { watcher.report(end: end) })
+    try? await stream.stopCapture()
 }
 
 switch CommandLine.arguments.dropFirst().first {
 case "show": show()
-case "read": read(Array(CommandLine.arguments.dropFirst(2)))
-default: print("Usage: timecode show | timecode read <pictures>")
+case "watch": try await watch(seconds: Double(CommandLine.arguments.dropFirst(2).first ?? "") ?? 10)
+default: print("Usage: timecode show | timecode watch <seconds>")
 }
