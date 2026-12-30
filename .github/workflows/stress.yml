@@ -31,6 +31,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the lag meter
+        run: swiftc -O Tests/Rig/timecode.swift -o timecode
       - run: Scripts/setup.sh && echo "RIG_FOLDER=$PWD/rig" >> "$GITHUB_ENV"
       - name: Install Sunshine
         run: |
@@ -43,7 +45,7 @@ jobs:
         run: |
           for database in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
             for service in kTCCServiceScreenCapture kTCCServiceAudioCapture kTCCServiceAccessibility kTCCServicePostEvent; do
-              for client in "0,'dev.lizardbyte.app.Sunshine'" "1,'$PWD/Sunshine.app/Contents/MacOS/Sunshine'" "1,'/opt/hca/hosted-compute-agent'" "1,'/bin/bash'" "1,'/usr/bin/python3'"; do
+              for client in "0,'dev.lizardbyte.app.Sunshine'" "1,'$PWD/Sunshine.app/Contents/MacOS/Sunshine'" "1,'/opt/hca/hosted-compute-agent'" "1,'/bin/bash'" "1,'/usr/bin/python3'" "1,'$PWD/timecode'"; do
                 type=${client%%,*}; name=${client#*,}
                 sudo sqlite3 "$database" "INSERT OR REPLACE INTO access VALUES('$service',$name,$type,2,4,1,NULL,NULL,NULL,'UNUSED',NULL,0,1736467200,NULL,NULL,'UNUSED',1736467200);" || true
               done
@@ -87,7 +89,6 @@ jobs:
         shell: bash
       - name: Start the test rig
         run: |
-          swiftc -O Tests/Rig/timecode.swift -o timecode
           # The lag meter reads the app's picture off this Mac's screen, so its window has to be open.
           open -a Simulator --args -CurrentDeviceUDID "$DEVICE"
           binary=$(find Sunshine.app/Contents/MacOS -type f -perm +111 | head -1)

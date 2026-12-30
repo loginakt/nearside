@@ -41,6 +41,7 @@ class RigTestCase: XCTestCase {
 
     /// Takes whichever app is streaming through every condition, judging it only by the picture it shows.
     func measureFromOutside(_ app: String) async throws {
+        XCUIDevice.shared.orientation = .landscapeLeft
         try await Task.sleep(for: .seconds(8))
         keepPicture("\(app) streaming")
         _ = try await rig("picture?name=\(app)")

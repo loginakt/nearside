@@ -1,6 +1,7 @@
 // Measures the whole delay from the PC's screen to the streaming app's picture, without asking the app.
 //
-//   timecode show            Draws the time as a row of black and white squares, at the top of this Mac's screen.
+//   timecode show            Draws the time as a row of black and white squares, at the top of this Mac's screen,
+//                            above a moving picture that is about as hard to compress as a busy game.
 //   timecode watch <seconds> Records the same screen, and finds that row and the app's smaller copy of it in every picture.
 //                            The copy shows an earlier time. The difference is the delay.
 import AppKit
@@ -48,7 +49,64 @@ final class CodeView: NSView {
     }
 }
 
-func show() {
+/// Two layers of random blocks sliding over each other. One alone would compress to almost nothing.
+@MainActor func showMotion(on screen: CGRect) {
+    let window = NSWindow(contentRect: screen, styleMask: .borderless, backing: .buffered, defer: false)
+    window.level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+    window.ignoresMouseEvents = true
+    let view = NSView(frame: screen)
+    view.wantsLayer = true
+    window.contentView = view
+    for index in 0..<2 {
+        let layer = CALayer()
+        layer.contents = blocks(width: Int(screen.width) * 2, height: Int(screen.height) * 2, seed: UInt64(index + 1))
+        layer.anchorPoint = .zero
+        layer.frame = CGRect(x: 0, y: 0, width: screen.width * 2, height: screen.height * 2)
+        layer.opacity = index == 0 ? 1 : 0.5
+        let slide = CABasicAnimation(keyPath: "position")
+        let far = CGPoint(x: -screen.width, y: -screen.height)
+        (slide.fromValue, slide.toValue) = index == 0 ? (CGPoint.zero, far) : (CGPoint(x: far.x, y: 0), CGPoint(x: 0, y: far.y))
+        slide.duration = 5
+        slide.autoreverses = true
+        slide.repeatCount = .infinity
+        layer.add(slide, forKey: nil)
+        view.layer!.addSublayer(layer)
+    }
+    window.orderFrontRegardless()
+}
+
+/// The same blocks every time, large and small, and never magenta.
+func blocks(width: Int, height: Int, seed: UInt64) -> CGImage {
+    var state = seed
+    func next() -> Int {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return Int(state >> 33)
+    }
+    let sizes = [64, 16, 4]
+    var grids: [[Int]] = []
+    for size in sizes {
+        let count = (width / size + 1) * (height / size + 1) * 3
+        grids.append((0..<count).map { _ in next() % 85 })
+    }
+    var pixels = [UInt8](repeating: 255, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            var (red, green, blue) = (0, 0, 0)
+            for (size, grid) in zip(sizes, grids) {
+                let i = ((y / size) * (width / size + 1) + x / size) * 3
+                (red, green, blue) = (red + grid[i], green + grid[i + 1], blue + grid[i + 2])
+            }
+            let i = (y * width + x) * 4
+            (pixels[i], pixels[i + 1], pixels[i + 2]) = (UInt8(min(red, 140)), UInt8(green), UInt8(blue))
+        }
+    }
+    return pixels.withUnsafeMutableBytes { bytes in
+        CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!.makeImage()!
+    }
+}
+
+@MainActor func show() {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let screen = NSScreen.main!.frame
@@ -59,6 +117,7 @@ func show() {
     window.ignoresMouseEvents = true
     window.contentView = CodeView()
     window.orderFrontRegardless()
+    showMotion(on: screen)
     print("showing on a \(Int(screen.width))x\(Int(screen.height)) screen at \(NSScreen.main!.maximumFramesPerSecond) Hz")
     fflush(stdout)
     app.run()
@@ -197,7 +256,19 @@ func watch(seconds: Double) async throws {
 }
 
 switch CommandLine.arguments.dropFirst().first {
-case "show": show()
-case "watch": try await watch(seconds: Double(CommandLine.arguments.dropFirst(2).first ?? "") ?? 10)
-default: print("Usage: timecode show | timecode watch <seconds>")
+case "show":
+    MainActor.assumeIsolated { show() }
+case "watch":
+    Task {
+        do {
+            try await watch(seconds: Double(CommandLine.arguments.dropFirst(2).first ?? "") ?? 10)
+            exit(0)
+        } catch {
+            print("couldn't watch the screen: \(error)")
+            exit(1)
+        }
+    }
+    dispatchMain()
+default:
+    print("Usage: timecode show | timecode watch <seconds>")
 }

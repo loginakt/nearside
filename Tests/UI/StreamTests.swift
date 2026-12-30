@@ -129,6 +129,7 @@ final class StreamTests: RigTestCase {
         app.buttons["game-Desktop"].tap()
         let handle = app.buttons["Stream menu"]
         try require(handle.waitForExistence(timeout: 10))
+        XCUIDevice.shared.orientation = .landscapeLeft
         // Let the phone finish turning, or taps land in the wrong place.
         try await Task.sleep(for: .seconds(4))
         if showStats, !app.staticTexts["stats"].exists {
@@ -182,7 +183,8 @@ final class StreamTests: RigTestCase {
     // MARK: Tools
 
     private func reading() throws -> Reading {
-        let text = app.staticTexts["stats"].label
+        // Large numbers are shown as 24,105.
+        let text = app.staticTexts["stats"].label.replacingOccurrences(of: #"(?<=\d),(?=\d)"#, with: "", options: .regularExpression)
         func numbers(_ pattern: String) throws -> [Double] {
             let match = try XCTUnwrap(try NSRegularExpression(pattern: pattern).firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), text)
             return (1..<match.numberOfRanges).map { Double((text as NSString).substring(with: match.range(at: $0))) ?? 0 }
