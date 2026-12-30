@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct HostsView: View {
+    let isPlaying: Bool
     let play: (HostApp, SavedHost) -> Void
 
     @Environment(HostStore.self) private var store
@@ -37,7 +38,7 @@ struct HostsView: View {
             .background(Theme.background)
             .overlay { if store.hosts.isEmpty && newlyFound.isEmpty { emptyState } }
             .navigationTitle("Nearside")
-            .navigationDestination(for: SavedHost.ID.self) { id in GamesView(hostID: id, play: play) }
+            .navigationDestination(for: SavedHost.ID.self) { id in GamesView(hostID: id, isPlaying: isPlaying, play: play) }
             .toolbar {
                 Button("Settings", systemImage: "gearshape") { showsSettings = true }
                 Button("Add PC", systemImage: "plus") { isAdding = true }

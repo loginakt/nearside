@@ -9,7 +9,7 @@ struct NearsideApp: App {
 
     var body: some Scene {
         WindowGroup {
-            HostsView(play: play)
+            HostsView(isPlaying: session != nil, play: play)
                 .environment(store)
                 .environment(network)
                 .fullScreenCover(item: $session) { session in

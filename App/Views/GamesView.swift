@@ -3,6 +3,8 @@ import SwiftUI
 
 struct GamesView: View {
     let hostID: SavedHost.ID
+    /// True while a stream covers this screen, when the controller belongs to the game.
+    let isPlaying: Bool
     let play: (HostApp, SavedHost) -> Void
 
     @Environment(HostStore.self) private var store
@@ -49,8 +51,8 @@ struct GamesView: View {
         }
         .navigationTitle(store.host(hostID)?.name ?? "PC")
         .refreshable { await load() }
-        .task(id: network.changes) { await load() }
-        .onAppear { navigator.start(handle) }
+        .task(id: [network.changes, isPlaying ? 1 : 0]) { if !isPlaying { await load() } }
+        .onChange(of: isPlaying, initial: true) { if isPlaying { navigator.stop() } else { navigator.start(handle) } }
         .onDisappear { navigator.stop() }
         .confirmationDialog(
             "Close the game that's running?", isPresented: .init(get: { toReplace != nil }, set: { if !$0 { toReplace = nil } }),
@@ -141,6 +143,7 @@ final class MenuNavigator {
     private var handler: ((Move) -> Void)?
 
     func start(_ handler: @escaping (Move) -> Void) {
+        stop()
         self.handler = handler
         GCController.controllers().forEach(listen)
         observer = NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] note in
@@ -162,12 +165,11 @@ final class MenuNavigator {
         guard let pad = controller.extendedGamepad else { return }
         controller.handlerQueue = .main
         pad.dpad.valueChangedHandler = { [weak self] _, x, y in
-            MainActor.assumeIsolated {
-                if x > 0.5 || y < -0.5 { self?.handler?(.next) } else if x < -0.5 || y > 0.5 { self?.handler?(.previous) }
-            }
+            let move: Move? = x > 0.5 || y < -0.5 ? .next : x < -0.5 || y > 0.5 ? .previous : nil
+            if let move { Task { @MainActor in self?.handler?(move) } }
         }
         pad.buttonA.pressedChangedHandler = { [weak self] _, _, pressed in
-            MainActor.assumeIsolated { if pressed { self?.handler?(.choose) } }
+            if pressed { Task { @MainActor in self?.handler?(.choose) } }
         }
     }
 }

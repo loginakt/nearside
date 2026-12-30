@@ -1,0 +1,93 @@
+# Streams from a real Sunshine host on the test Mac while its connection is made worse. See Tests/UI/StreamTests.swift.
+name: stress
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: Which test to run
+        type: choice
+        default: testConditions
+        options: [testConditions, testStartAndLeave, testLongStream]
+      amount:
+        description: Rounds for testStartAndLeave, or minutes for testLongStream
+        default: "25"
+      sanitizer:
+        description: Extra checking while the app runs
+        type: choice
+        default: none
+        options: [none, address, thread]
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: Scripts/setup.sh && echo "RIG_FOLDER=$PWD/rig" >> "$GITHUB_ENV"
+      - name: Install Sunshine
+        run: |
+          curl -fsSL --retry 3 https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg -o sunshine.dmg
+          echo "795f03a389c5726f9a7b15f501dc1ddf204b442cae565859ac83aae027a9e07c  sunshine.dmg" | shasum -a 256 -c -
+          hdiutil attach -quiet -nobrowse -mountpoint sunshine-disk sunshine.dmg
+          cp -R sunshine-disk/Sunshine.app . && hdiutil detach -quiet sunshine-disk
+          codesign -dv Sunshine.app 2>&1 | grep -E "Identifier|Authority" || true
+      - name: Let Sunshine see the screen of this test Mac
+        run: |
+          for database in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
+            for service in kTCCServiceScreenCapture kTCCServiceAudioCapture kTCCServiceAccessibility kTCCServicePostEvent; do
+              for client in "0,'dev.lizardbyte.app.Sunshine'" "1,'$PWD/Sunshine.app/Contents/MacOS/Sunshine'" "1,'/opt/hca/hosted-compute-agent'" "1,'/bin/bash'" "1,'/usr/bin/python3'"; do
+                type=${client%%,*}; name=${client#*,}
+                sudo sqlite3 "$database" "INSERT OR REPLACE INTO access VALUES('$service',$name,$type,2,4,1,NULL,NULL,NULL,'UNUSED',NULL,0,1736467200,NULL,NULL,'UNUSED',1736467200);" || true
+              done
+            done
+          done
+      - name: Build
+        run: |
+          set -o pipefail
+          device=$(xcrun simctl list devices available | grep -oE "iPhone [0-9]+ Pro \([0-9A-F-]{36}\)" | tail -1 | grep -oE "[0-9A-F-]{36}")
+          echo "DEVICE=$device" >> "$GITHUB_ENV"
+          case "${{ inputs.sanitizer }}" in
+            address) extra=(-enableAddressSanitizer YES) ;;
+            thread) extra=(-enableThreadSanitizer YES) ;;
+            *) extra=() ;;
+          esac
+          xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$device" -derivedDataPath build-sim "${extra[@]}" \
+            build-for-testing 2>&1 | grep -E "error:|BUILD" | sort -u
+          xcrun simctl boot "$device" || true
+          xcrun simctl bootstatus "$device" -b > /dev/null
+        shell: bash
+      - name: Start the test rig
+        run: |
+          binary=$(find Sunshine.app/Contents/MacOS -type f -perm +111 | head -1)
+          nohup python3 Tests/Rig/rig.py "$RIG_FOLDER" "$PWD/$binary" > rig-output.txt 2>&1 &
+          for _ in $(seq 60); do curl -s http://127.0.0.1:9900/usage && break; sleep 1; done
+          cat rig-output.txt
+      - name: Test
+        env:
+          TEST_RUNNER_RIG: "1"
+          TEST_RUNNER_ROUNDS: ${{ inputs.amount }}
+          TEST_RUNNER_MINUTES: ${{ inputs.amount }}
+          TEST: ${{ inputs.test }}
+        run: |
+          set -o pipefail
+          xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$DEVICE" -derivedDataPath build-sim \
+            -resultBundlePath stress.xcresult -only-testing:"UITests/StreamTests/$TEST" test-without-building 2>&1 | tee test-output.txt | grep -E "RESULT|error:|TEST|Executed|ThreadSanitizer|AddressSanitizer"
+        shell: bash
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          xcrun xcresulttool export attachments --path stress.xcresult --output-path out/pictures || true
+          cp "$RIG_FOLDER"/*.log "$RIG_FOLDER"/sunshine-output.txt rig-output.txt test-output.txt out/ || true
+          cp ~/Library/Logs/DiagnosticReports/Nearside* out/ 2>/dev/null || true
+          screencapture -x out/screen.png || true
+          tail -40 "$RIG_FOLDER/sunshine.log" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: stress
+          path: out
+          retention-days: 3

@@ -82,7 +82,8 @@ final class StreamSession: Identifiable {
             ? host.goodKbps[network.kind.rawValue] ?? (network.kind == .wifi && !network.usesVPN ? 20_000 : 8_000)
             : settings.manualMbps * 1000
         controller = QualityController(start: start, ceiling: settings.picksQuality ? ceiling : max(start, 1000))
-        mode = settings.picksQuality ? StreamMode.best(for: start, from: choices) : settings.manualMode ?? choices[0]
+        let mode = settings.picksQuality ? StreamMode.best(for: start, from: choices) : settings.manualMode ?? choices[0]
+        self.mode = mode
         stats = Stats(mode: mode)
         stats.targetKbps = controller.target
         bitrateIsFixed = !settings.picksQuality

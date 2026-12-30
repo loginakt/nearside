@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Runs on a throwaway test Mac. Starts a streaming host and lets the tests break the connection to it.
+
+The tests ask for things over HTTP on this machine only, for example /net?kbps=5000&loss=0.02
+"""
+import base64
+import http.server
+import json
+import os
+import secrets
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+FOLDER = sys.argv[1]
+SUNSHINE = sys.argv[2]
+USER, PASSWORD = "test", secrets.token_urlsafe(16)  # New on every run, and gone with the machine.
+PORTS = "47984:48010"
+host = None
+
+
+def sudo(*command, text=None):
+    return subprocess.run(["sudo", *command], input=text, text=True, capture_output=True)
+
+
+def network(kbps=0, loss=0.0, delay=0, queue_ms=400):
+    """Limits both directions. All zeros removes every limit."""
+    if not (kbps or loss or delay):
+        sudo("pfctl", "-F", "all")
+        return "clear"
+    for pipe in ("1", "2"):
+        options = ["pipe", pipe, "config", "delay", str(delay // 2), "plr", str(loss)]
+        if kbps:
+            size = max(16, min(1000, kbps * queue_ms // 8000))
+            options += ["bw", f"{kbps}Kbit/s", "queue", f"{size}Kbytes"]
+        done = sudo("dnctl", *options)
+        if done.returncode:
+            raise RuntimeError(done.stderr)
+    rules = (f"dummynet out quick on lo0 proto {{ tcp, udp }} from any port {PORTS} to any pipe 1\n"
+             f"dummynet out quick on lo0 proto {{ tcp, udp }} from any to any port {PORTS} pipe 2\n")
+    done = sudo("pfctl", "-f", "-", text=rules)
+    if done.returncode:
+        raise RuntimeError(done.stderr)
+    sudo("pfctl", "-e")
+    return "limited"
+
+
+def host_request(path, body=None):
+    request = urllib.request.Request("https://127.0.0.1:47990" + path, method="POST" if body else "GET")
+    request.add_header("Authorization", "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode())
+    data = None
+    if body:
+        request.add_header("Content-Type", "application/json")
+        data = json.dumps(body).encode()
+    # The host makes its own certificate, and this never leaves the machine.
+    context = ssl._create_unverified_context()
+    return urllib.request.urlopen(request, data, timeout=10, context=context).read().decode()
+
+
+def enter_pin(pin):
+    for _ in range(50):
+        waiting = json.loads(host_request("/api/pin"))["pairings"]
+        if waiting:
+            return host_request("/api/pin", {"pairing_id": waiting[0]["id"], "pin": pin, "name": "Test phone"})
+        time.sleep(0.2)
+    raise RuntimeError("Nobody is asking to pair")
+
+
+def start_host():
+    global host
+    config = os.path.join(FOLDER, "sunshine.conf")
+    log = open(os.path.join(FOLDER, "sunshine-output.txt"), "a")
+    host = subprocess.Popen([SUNSHINE, config], stdout=log, stderr=log)
+    for _ in range(60):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:47989/serverinfo", timeout=1)
+            return "started"
+        except OSError:
+            time.sleep(0.5)
+    raise RuntimeError("The streaming host didn't start")
+
+
+def stop_host():
+    host.kill()
+    host.wait()
+    return "stopped"
+
+
+def app_usage():
+    """Memory in MB and CPU in percent of the app being tested."""
+    lines = subprocess.run(["ps", "-axo", "rss=,%cpu=,command="], capture_output=True, text=True).stdout.splitlines()
+    for line in lines:
+        if "/Nearside.app/Nearside" in line:
+            rss, cpu, _ = line.split(None, 2)
+            return f"{int(rss) // 1024} {cpu}"
+    return "0 0"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = urllib.parse.urlparse(self.path)
+        options = {key: values[0] for key, values in urllib.parse.parse_qs(url.query).items()}
+        try:
+            if url.path == "/net":
+                reply = network(int(options.get("kbps", 0)), float(options.get("loss", 0)), int(options.get("delay", 0)))
+            elif url.path == "/pin":
+                reply = enter_pin(options["pin"])
+            elif url.path == "/host":
+                reply = start_host() if options["run"] == "1" else stop_host()
+            elif url.path == "/usage":
+                reply = app_usage()
+            elif url.path == "/picture":
+                subprocess.run(["screencapture", "-x", os.path.join(FOLDER, os.path.basename(options["name"]) + ".png")])
+                reply = "ok"
+            else:
+                reply = "unknown"
+            self.send_response(200)
+        except Exception as problem:  # Reported to the test, which fails with the message.
+            self.send_response(500)
+            reply = repr(problem)
+        self.end_headers()
+        self.wfile.write(reply.encode())
+
+    def log_message(self, *_):
+        pass
+
+
+os.makedirs(FOLDER, exist_ok=True)
+with open(os.path.join(FOLDER, "sunshine.conf"), "w") as file:
+    file.write(f"file_state = {FOLDER}/state.json\ncredentials_file = {FOLDER}/state.json\nlog_path = {FOLDER}/sunshine.log\n"
+               f"file_apps = {FOLDER}/apps.json\nmin_log_level = info\n")
+with open(os.path.join(FOLDER, "apps.json"), "w") as file:
+    json.dump({"env": {}, "apps": [{"name": "Desktop"}, {"name": "Second game"}]}, file)
+subprocess.run([SUNSHINE, os.path.join(FOLDER, "sunshine.conf"), "--creds", USER, PASSWORD], capture_output=True, timeout=60)
+print(start_host(), flush=True)
+http.server.ThreadingHTTPServer(("127.0.0.1", 9900), Handler).serve_forever()
