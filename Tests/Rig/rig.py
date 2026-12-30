@@ -51,10 +51,10 @@ def network(kbps=0, loss=0.0, delay=0, queue_ms=400):
 
 
 def host_request(path, body=None):
-    request = urllib.request.Request("https://127.0.0.1:47990" + path, method="POST" if body else "GET")
+    request = urllib.request.Request("https://127.0.0.1:47990" + path, method="GET" if body is None else "POST")
     request.add_header("Authorization", "Basic " + base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode())
     data = None
-    if body:
+    if body is not None:
         request.add_header("Content-Type", "application/json")
         data = json.dumps(body).encode()
     # The host makes its own certificate, and this never leaves the machine.
@@ -147,6 +147,8 @@ def notice_stalls():
 
 
 def watch(seconds):
+    # macOS may ask whether Sunshine can use the network, right on top of the phone.
+    subprocess.run(["killall", "UserNotificationCenter"], capture_output=True)
     done = subprocess.run([TIMECODE, "watch", str(seconds)], capture_output=True, text=True, timeout=seconds + 60)
     return done.stdout.strip() or done.stderr.strip()[-500:]
 
@@ -183,6 +185,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply = outage(float(options["seconds"]), int(options["watch"]))
             elif url.path == "/settings":
                 reply = write_settings(*(int(options[name]) for name in ("width", "height", "fps", "mbps")))
+            elif url.path == "/close":
+                reply = host_request("/api/apps/close", {})
             elif url.path == "/load":
                 reply = f"{os.getloadavg()[0]:.1f}"
             elif url.path == "/usage":
@@ -192,7 +196,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply = "ok"
             else:
                 reply = "unknown"
-            if url.path in ("/net", "/host", "/outage"):
+            if url.path in ("/net", "/host", "/outage", "/close"):
                 note(f"{self.path} {reply}")
             self.send_response(200)
         except Exception as problem:  # Reported to the test, which fails with the message.

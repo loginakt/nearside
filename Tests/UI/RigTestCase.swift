@@ -66,7 +66,7 @@ class RigTestCase: XCTestCase {
         log("\(app), memory MB and CPU %: \(try await rig("usage"))")
         // Leaves nothing running that could disturb the next app.
         streaming.terminate()
-        _ = try await rig("host?run=0")
-        _ = try await rig("host?run=1")
+        _ = try await rig("close")
+        try await Task.sleep(for: .seconds(15))
     }
 }
