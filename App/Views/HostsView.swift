@@ -10,6 +10,7 @@ struct HostsView: View {
     @State private var isAdding = false
     @State private var showsSettings = false
     @State private var path: [SavedHost.ID] = []
+    @State private var hasOpened = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -47,7 +48,12 @@ struct HostsView: View {
         .sheet(isPresented: $showsSettings) { SettingsView() }
         .sheet(isPresented: $isAdding) { AddHostView { pairing = PairingTarget(address: $0) } }
         .sheet(item: $pairing) { target in PairView(address: target.address) { path = [$0] } }
-        .onAppear { discovery.start() }
+        .onAppear {
+            discovery.start()
+            // Most people have one PC, so go straight to its games.
+            if !hasOpened, store.hosts.count == 1 { path = [store.hosts[0].id] }
+            hasOpened = true
+        }
         .onDisappear { discovery.stop() }
     }
 

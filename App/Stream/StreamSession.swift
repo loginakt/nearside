@@ -162,7 +162,7 @@ final class StreamSession: Identifiable {
     private func connect(attempt: Int?) async {
         do {
             let identity = try await ClientIdentity.load()
-            let found = try await HostFinder.reach(host, identity: identity)
+            let found = try await HostFinder.reach(host, identity: identity, usesVPN: network.usesVPN)
             guard found.info.isPaired else { throw HostConnection.Problem.notPaired }
             remember(found)
 

@@ -16,7 +16,7 @@ This is for anyone checking whether Nearside is safe before installing it or giv
 
 ## What the app sends, and where
 
-It talks to your PC and nothing else. There are no analytics, accounts, ads or servers of ours. To check, search the code for `http`: the only addresses built are the ones you typed or that your network announced.
+It talks to your PC and nothing else. There are no analytics, accounts, ads or servers of ours. To check, search the code for `http`: the only addresses built are the ones you typed or that your network announced. With a VPN on, the app also tries your PC's name as an address. Whichever address answers has to show your PC's certificate.
 
 | To the PC | Protected by |
 | --- | --- |

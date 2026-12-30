@@ -14,10 +14,18 @@ enum HostFinder {
         }
     }
 
-    /// Asks every known address at once and takes the first answer.
-    static func reach(_ host: SavedHost, identity: ClientIdentity) async throws -> Found {
-        try await withThrowingTaskGroup(of: Found.self) { group in
-            for address in host.addresses {
+    /// Asks every known address at once and takes the first answer that has the right certificate.
+    ///
+    /// With a VPN on, the PC's name is tried too. Tailscale understands names, so a PC paired at home works away from
+    /// home without typing another address.
+    static func reach(_ host: SavedHost, identity: ClientIdentity, usesVPN: Bool) async throws -> Found {
+        var addresses = host.addresses
+        if usesVPN, let first = addresses.first, let named = HostAddress(host.name) {
+            let guess = HostAddress(host: named.host, port: first.port)
+            if !addresses.contains(guess) { addresses.append(guess) }
+        }
+        return try await withThrowingTaskGroup(of: Found.self) { group in
+            for address in addresses {
                 group.addTask {
                     let connection = HostConnection(
                         address: address, httpsPort: host.httpsPort, certificate: host.certificate, identity: identity)

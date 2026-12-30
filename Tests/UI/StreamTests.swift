@@ -16,7 +16,7 @@ final class StreamTests: RigTestCase {
     /// One stream, taken through every condition in turn.
     func testConditions() async throws {
         app.launch()
-        try await pairIfNeeded()
+        try await pair()
         try await startStream(showStats: true)
 
         try await measure("clean", seconds: 30)
@@ -51,7 +51,7 @@ final class StreamTests: RigTestCase {
     /// The same sequence every app in CompareTests goes through.
     func testFromOutside() async throws {
         app.launch()
-        try await pairIfNeeded()
+        try await pair()
         try await startStream(showStats: false)
         try await measureFromOutside("Nearside")
     }
@@ -59,7 +59,8 @@ final class StreamTests: RigTestCase {
     /// Starting and leaving over and over finds leaks, races and crashes.
     func testStartAndLeave() async throws {
         app.launch()
-        try await pairIfNeeded()
+        try await pair()
+        try addSecondAddress()
         var times: [Int] = []
         let rounds = Int(ProcessInfo.processInfo.environment["ROUNDS"] ?? "") ?? 25
         let first = try await rig("usage")
@@ -86,7 +87,7 @@ final class StreamTests: RigTestCase {
     /// Leaves one stream running for a long time.
     func testLongStream() async throws {
         app.launch()
-        try await pairIfNeeded()
+        try await pair()
         try await startStream(showStats: true)
         let minutes = Int(ProcessInfo.processInfo.environment["MINUTES"] ?? "") ?? 20
         for minute in 1...minutes {
@@ -99,7 +100,7 @@ final class StreamTests: RigTestCase {
 
     // MARK: Steps
 
-    private func pairIfNeeded() async throws {
+    private func pair() async throws {
         // iOS asks once before an app may use the local network.
         addUIInterruptionMonitor(withDescription: "network") { alert in
             guard alert.buttons["Allow"].exists else { return false }
@@ -107,22 +108,30 @@ final class StreamTests: RigTestCase {
             return true
         }
         try require(app.staticTexts["Nearside"].waitForExistence(timeout: 20))
-        let saved = app.cells.containing(.staticText, identifier: "127.0.0.1").firstMatch
-        if !saved.waitForExistence(timeout: 2) {
-            app.buttons["Add PC"].firstMatch.tap()
-            let field = app.textFields["address"]
-            try require(field.waitForExistence(timeout: 5))
-            field.tap()
-            field.typeText("127.0.0.1")
-            app.buttons["Next"].tap()
-            let pin = app.staticTexts["pin"]
-            try require(pin.waitForExistence(timeout: 30), app.debugDescription)
-            _ = try await rig("pin?pin=\(pin.label)")
-        } else {
-            saved.tap()
-        }
+        try add("127.0.0.1")
+        let pin = app.staticTexts["pin"]
+        try require(pin.waitForExistence(timeout: 30), app.debugDescription)
+        _ = try await rig("pin?pin=\(pin.label)")
         try require(app.buttons["game-Desktop"].waitForExistence(timeout: 20), app.debugDescription)
         keepPicture("games")
+    }
+
+    private func add(_ address: String) throws {
+        app.buttons["Add PC"].firstMatch.tap()
+        let field = app.textFields["address"]
+        try require(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText(address)
+        app.buttons["Next"].tap()
+    }
+
+    /// The same PC under another name must be recognised by its certificate, without a PIN.
+    private func addSecondAddress() throws {
+        app.navigationBars.buttons.firstMatch.tap()
+        try require(app.staticTexts["Nearside"].waitForExistence(timeout: 10))
+        try add("localhost")
+        try require(app.buttons["game-Desktop"].waitForExistence(timeout: 20), app.debugDescription)
+        log("second address accepted without a PIN: \(!app.staticTexts["pin"].exists)")
     }
 
     private func startStream(showStats: Bool) async throws {
