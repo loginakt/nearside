@@ -17,8 +17,8 @@ final class VideoRenderer: @unchecked Sendable {
     struct Counters {
         var received = 0
         var lost = 0
-        var late = 0
-        var bytes: UInt64 = 0
+        /// How long frames are waiting somewhere in the network.
+        var networkQueueMs = 0.0
         var holdMs = 0.0
         /// Time the PC spent capturing and compressing, averaged.
         var hostMs = 0.0
@@ -27,6 +27,17 @@ final class VideoRenderer: @unchecked Sendable {
         var worstQueueMs = 0.0
         /// The longest wait between two frames.
         var longestGapMs = 0.0
+
+        mutating func add(_ other: Counters) {
+            let total = Double(max(received + other.received, 1))
+            queueMs = (queueMs * Double(received) + other.queueMs * Double(other.received)) / total
+            if other.received > 0 { (hostMs, holdMs) = (other.hostMs, other.holdMs) }
+            received += other.received
+            lost += other.lost
+            networkQueueMs = max(networkQueueMs, other.networkQueueMs)
+            worstQueueMs = max(worstQueueMs, other.worstQueueMs)
+            longestGapMs = max(longestGapMs, other.longestGapMs)
+        }
     }
 
     private let output: AVSampleBufferVideoRenderer
@@ -36,6 +47,7 @@ final class VideoRenderer: @unchecked Sendable {
 
     private let lock = NSLock()
     private var counters = Counters()
+    private var queueMeter = QueueMeter()
     private var hostTotal = 0.0, hostCount = 0, queueTotal = 0.0
     private var lastFrameNumber: Int32?
     private var lastArrival: Double?
@@ -93,6 +105,7 @@ final class VideoRenderer: @unchecked Sendable {
         lock.withLock {
             var result = counters
             result.hostMs = hostCount > 0 ? hostTotal / Double(hostCount) : 0
+            result.networkQueueMs = queueMeter.take(now: CACurrentMediaTime())
             result.queueMs = counters.received > 0 ? queueTotal / Double(counters.received) : 0
             counters = Counters()
             (hostTotal, hostCount, queueTotal) = (0, 0, 0)
@@ -134,10 +147,9 @@ final class VideoRenderer: @unchecked Sendable {
         let queued = Double(LiGetMicroseconds() - unit.enqueueTimeUs) / 1000
         lock.withLock {
             counters.received += 1
-            counters.bytes += UInt64(unit.fullLength)
+            queueMeter.add(captured: Double(unit.presentationTimeUs) / 1_000_000, arrived: arrived)
             if let last = lastFrameNumber, unit.frameNumber > last + 1 { counters.lost += Int(unit.frameNumber - last - 1) }
             if let last = lastArrival { counters.longestGapMs = max(counters.longestGapMs, (arrived - last) * 1000) }
-            counters.late = clock.lateFrames
             counters.holdMs = evensOutMotion ? clock.hold * 1000 : 0
             queueTotal += queued
             counters.worstQueueMs = max(counters.worstQueueMs, queued)

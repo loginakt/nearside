@@ -37,6 +37,8 @@ jobs:
         run: |
           set -o pipefail
           device=$(xcrun simctl list devices available | grep -oE "iPhone [0-9]+ Pro \([0-9A-F-]{36}\)" | tail -1 | grep -oE "[0-9A-F-]{36}")
+          # The first start of a simulator on these machines can take minutes, which the tests would count as a failure.
+          xcrun simctl boot "$device" && xcrun simctl bootstatus "$device" -b > /dev/null
           for scheme in Nearside UITests; do
             xcodebuild -project Nearside.xcodeproj -scheme "$scheme" -destination "id=$device" -derivedDataPath build-sim \
               test 2>&1 | grep -E "error:|\*\* TEST|failed|^ld|Undefined|RESULT|Executed" | sort -u

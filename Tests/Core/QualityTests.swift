@@ -3,7 +3,7 @@ import XCTest
 
 /// Runs the automatic quality against simulated connections, and compares it with a bitrate that never changes.
 ///
-/// The model: the PC sends frames at the chosen bitrate into a connection that carries so many bits per second.
+/// The model: the PC sends frames at the chosen bitrate into a connection that carries so many bits per sample.
 /// What doesn't fit waits in a queue, which is what the round trip measures. When the queue is full, packets
 /// are thrown away. The numbers are only as good as this model. Real connections are tested separately.
 final class QualityTests: XCTestCase {
@@ -26,15 +26,15 @@ final class QualityTests: XCTestCase {
     }
 
     private static let nothing = LinkSample(
-        receivedKbps: 0, framesReceived: 0, framesLost: 0, packetsReceived: 0, packetsRepaired: 0, roundTripMs: nil)
+        receivedKbps: 0, framesReceived: 0, framesLost: 0, packetsReceived: 0, packetsRepaired: 0, queuedMs: 0)
 
     private func run(_ link: Link, start: Int, automatic: Bool, seconds: Int = 180) -> Outcome {
         var controller = QualityController(start: start, ceiling: 80_000)
         var random = Seeded(8)
         var target = Double(start)
         var pending: (kbps: Double, at: Double)?
-        var queue = 0.0, smoothed = link.baseMs
-        var second = Self.nothing
+        var queue = 0.0, meter = QueueMeter()
+        var sample = Self.nothing
         var outcome = Outcome()
         var lost = 0, laggy = 0
         let frames = seconds * 60, step = 1.0 / 60
@@ -56,26 +56,27 @@ final class QualityTests: XCTestCase {
             queue = max(0, min(queue + size, max(full, queue)) - capacity * step)
 
             let extra = queue / capacity * 1000
-            if frame % 6 == 0 { smoothed += (link.baseMs + extra - smoothed) / 8 }
             if survives {
-                second.framesReceived += 1
-                second.packetsReceived += packets
-                second.packetsRepaired += noise
+                meter.add(captured: time, arrived: 9000 + time + (link.baseMs / 2 + extra + Double.random(in: 0...4, using: &random)) / 1000)
+                sample.framesReceived += 1
+                sample.packetsReceived += packets
+                sample.packetsRepaired += noise
                 outcome.averageKbps += size / Double(seconds)
             } else {
-                second.framesLost += 1
+                sample.framesLost += 1
                 lost += 1
             }
-            second.receivedKbps += size * (1 - overflow)
+            sample.receivedKbps += size * (1 - overflow)
             if extra > 50 { laggy += 1 }
             outcome.worstLagMs = max(outcome.worstLagMs, extra)
 
-            if frame % 60 == 59 {
-                second.roundTripMs = smoothed
-                if automatic, let next = controller.update(second, now: time) {
+            if frame % 12 == 11 {
+                sample.receivedKbps *= 5
+                sample.queuedMs = meter.take(now: time)
+                if automatic, let next = controller.update(sample, now: time) {
                     pending = (Double(next), time + link.baseMs / 1000 + 0.05)
                 }
-                second = Self.nothing
+                sample = Self.nothing
             }
         }
         outcome.lost = Double(lost) / Double(frames)
@@ -147,8 +148,8 @@ final class QualityTests: XCTestCase {
                     receivedKbps: .random(in: 0...200_000, using: &random), framesReceived: .random(in: 0...120, using: &random),
                     framesLost: .random(in: 0...120, using: &random), packetsReceived: .random(in: 0...9000, using: &random),
                     packetsRepaired: .random(in: 0...900, using: &random),
-                    roundTripMs: Bool.random(using: &random) ? nil : .random(in: 0...2000, using: &random))
-                if let next = controller.update(sample, now: Double(second)) { XCTAssertEqual(next, controller.target) }
+                    queuedMs: .random(in: 0...2000, using: &random))
+                if let next = controller.update(sample, now: Double(second) / 5) { XCTAssertEqual(next, controller.target) }
                 XCTAssertTrue((1_000...50_000).contains(controller.target))
             }
         }

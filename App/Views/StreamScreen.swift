@@ -72,7 +72,8 @@ struct StreamScreen: View {
     private var menuHandle: some View {
         VStack {
             Button { session.isMenuShown = true } label: {
-                Capsule().fill(.white.opacity(0.28)).frame(width: 44, height: 5).padding(.horizontal, 30).padding(.vertical, 12)
+                // Lights up when there is a suggestion in the menu.
+                Capsule().fill(session.betterMode == nil ? .white.opacity(0.28) : Theme.accent).frame(width: 44, height: 5).padding(.horizontal, 30).padding(.vertical, 12)
                     .contentShape(.rect)
             }
             .accessibilityLabel("Stream menu")
@@ -124,7 +125,7 @@ private struct StatsView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(stats.mode.description), showing \(stats.fps)")
             Text("Using \(mbps(stats.receivedKbps)) of \(mbps(stats.targetKbps)) Mbps")
-            Text("Network \(stats.roundTripMs.map(String.init) ?? "–") ms, PC \(ms(stats.hostMs)) ms, hold \(ms(stats.holdMs)) ms")
+            Text("Network \(stats.roundTripMs.map(String.init) ?? "–") ms with \(ms(stats.networkQueueMs)) ms of queue, PC \(ms(stats.hostMs)) ms, hold \(ms(stats.holdMs)) ms")
             Text("Queue \(ms(stats.queueMs)) ms, worst \(ms(stats.worstQueueMs)) ms, longest gap \(ms(stats.longestGapMs)) ms")
             Text("Lost \(stats.totalLost) of \(stats.totalFrames + stats.totalLost) frames, sound gaps \(stats.soundGaps)")
             Text("Started in \(stats.startMs) ms, reconnected \(stats.reconnects)×, last took \(stats.lastRecoveryMs) ms")

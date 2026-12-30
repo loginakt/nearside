@@ -22,9 +22,9 @@ final class StreamSession: Identifiable {
         var hostMs = 0.0
         var queueMs = 0.0
         var worstQueueMs = 0.0
+        var networkQueueMs = 0.0
         var holdMs = 0.0
         var longestGapMs = 0.0
-        var lostFrames = 0
         var totalLost = 0
         var totalFrames = 0
         var soundGaps = 0
@@ -40,7 +40,7 @@ final class StreamSession: Identifiable {
     let video = VideoRenderer()
     private(set) var state = State.connecting("Finding your PC")
     private(set) var stats: Stats
-    /// Set when the connection could carry a sharper picture than the one it started with.
+    /// Set when another picture size would suit the connection better than the one it started with.
     private(set) var betterMode: StreamMode?
     var isKeyboardShown = false
     var isMenuShown = false { didSet { if isMenuShown { gamepads.releaseAll() } } }
@@ -60,7 +60,9 @@ final class StreamSession: Identifiable {
     private var work: Task<Void, Never>?
     private var ticker: Task<Void, Never>?
     private var bitrateRequest: Task<Void, Never>?
-    private var bitrateIsFixed = false
+    /// False once the PC's software turns out not to support changing the bitrate during a stream.
+    private var canChangeBitrate = true
+    private var ticksInTrouble = 0
     private var lastPackets = (video: UInt32(0), repaired: UInt32(0), bytes: UInt32(0))
     private var clockStart = ContinuousClock.now
     private var lostAt: ContinuousClock.Instant?
@@ -86,7 +88,6 @@ final class StreamSession: Identifiable {
         self.mode = mode
         stats = Stats(mode: mode)
         stats.targetKbps = controller.target
-        bitrateIsFixed = !settings.picksQuality
         video.evensOutMotion = settings.evensOutMotion
     }
 
@@ -121,10 +122,15 @@ final class StreamSession: Identifiable {
     }
 
     func switchToBetterMode() {
-        guard let better = betterMode else { return }
-        betterMode = nil
+        guard let betterMode else { return }
         isMenuShown = false
-        mode = better
+        rejoin(in: betterMode)
+    }
+
+    /// A picture size can only change by leaving and rejoining, which takes a moment.
+    private func rejoin(in mode: StreamMode) {
+        betterMode = nil
+        self.mode = mode
         dropConnection()
     }
 
@@ -305,6 +311,8 @@ final class StreamSession: Identifiable {
 
     // MARK: Once a second
 
+    private static let ticksPerSecond = 5
+
     private func startTicking() {
         ticker?.cancel()
         _ = video.takeCounters()
@@ -312,18 +320,26 @@ final class StreamSession: Identifiable {
         ticker = Task {
             var silence = SilenceDetector()
             var clearSeconds = 0
-            var quarter = 0
+            var tick = 0
+            var second = VideoRenderer.Counters()
+            var bytes = 0
             let network = self.network.changes
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(250))
+                try? await Task.sleep(for: .seconds(1 / Double(Self.ticksPerSecond)))
                 guard !Task.isCancelled, self.state == .streaming else { return }
                 // Having just changed networks is good reason to suspect the worst sooner.
                 silence.limit = self.network.changes == network ? 3 : 1
                 if silence.isSilent(totalBytes: Self.totalBytes(), now: self.now) { return self.dropConnection() }
-                quarter += 1
-                guard quarter % 4 == 0 else { continue }
-                clearSeconds = self.tick() ? clearSeconds + 1 : 0
+
+                let counters = video.takeCounters()
+                bytes += self.adjustQuality(counters)
+                second.add(counters)
+                tick += 1
+                guard tick % Self.ticksPerSecond == 0 else { continue }
+                self.show(second, bytes: bytes)
+                clearSeconds = second.lost == 0 && second.received > 0 ? clearSeconds + 1 : 0
                 self.offerBetterMode(clearSeconds: clearSeconds)
+                (second, bytes) = (VideoRenderer.Counters(), 0)
             }
         }
     }
@@ -335,36 +351,47 @@ final class StreamSession: Identifiable {
         return UInt64(picture.byteCountReceived) + UInt64(audio.byteCountReceived)
     }
 
-    /// Returns true when the connection had no trouble.
-    private func tick() -> Bool {
-        let counters = video.takeCounters()
+    /// Returns the bytes of picture that arrived since the last call.
+    private func adjustQuality(_ counters: VideoRenderer.Counters) -> Int {
         var picture = RTP_VIDEO_STATS()
         LiGetRTPVideoStats(&picture)
-
-        var roundTrip: UInt32 = 0, variance: UInt32 = 0
-        let ms = LiGetEstimatedRttInfo(&roundTrip, &variance) ? Double(roundTrip) : nil
-        let kbps = Double(picture.byteCountReceived &- lastPackets.bytes) * 8 / 1000
+        let bytes = Int(picture.byteCountReceived &- lastPackets.bytes)
         let sample = LinkSample(
-            receivedKbps: kbps, framesReceived: counters.received, framesLost: counters.lost,
+            receivedKbps: Double(bytes * Self.ticksPerSecond) * 8 / 1000,
+            framesReceived: counters.received, framesLost: counters.lost,
             packetsReceived: Int(picture.packetCountVideo &- lastPackets.video),
-            packetsRepaired: Int(picture.packetCountFecRecovered &- lastPackets.repaired), roundTripMs: ms)
+            packetsRepaired: Int(picture.packetCountFecRecovered &- lastPackets.repaired), queuedMs: counters.networkQueueMs)
         lastPackets = (picture.packetCountVideo, picture.packetCountFecRecovered, picture.byteCountReceived)
+        guard store.settings.picksQuality else { return bytes }
+        if canChangeBitrate {
+            if let target = controller.update(sample, now: now) { apply(target) }
+        } else {
+            // Rejoining is the only way down, so be sure first.
+            ticksInTrouble = sample.isStruggling ? ticksInTrouble + 1 : max(0, ticksInTrouble - 1)
+            if ticksInTrouble >= 3 * Self.ticksPerSecond, controller.update(sample, now: now) != nil {
+                ticksInTrouble = 0
+                rejoin(in: StreamMode.best(for: controller.target, from: choices))
+            }
+        }
+        return bytes
+    }
 
-        stats.fps = counters.received
-        stats.receivedKbps = Int(kbps)
-        stats.roundTripMs = ms.map { Int($0) }
-        stats.hostMs = counters.hostMs
-        stats.queueMs = counters.queueMs
-        stats.worstQueueMs = counters.worstQueueMs
-        stats.holdMs = counters.holdMs
-        stats.longestGapMs = counters.longestGapMs
-        stats.lostFrames = counters.lost
-        stats.totalLost += counters.lost
-        stats.totalFrames += counters.received
-        stats.soundGaps = Int(ns_audio_get_stats().gaps)
-
-        if !bitrateIsFixed, let target = controller.update(sample, now: now) { apply(target) }
-        return counters.lost == 0 && counters.received > 0
+    private func show(_ counters: VideoRenderer.Counters, bytes: Int) {
+        var roundTrip: UInt32 = 0, variance: UInt32 = 0
+        var next = stats
+        next.roundTripMs = LiGetEstimatedRttInfo(&roundTrip, &variance) ? Int(roundTrip) : nil
+        next.fps = counters.received
+        next.receivedKbps = bytes * 8 / 1000
+        next.hostMs = counters.hostMs
+        next.queueMs = counters.queueMs
+        next.worstQueueMs = counters.worstQueueMs
+        next.networkQueueMs = counters.networkQueueMs
+        next.holdMs = counters.holdMs
+        next.longestGapMs = counters.longestGapMs
+        next.totalLost += counters.lost
+        next.totalFrames += counters.received
+        next.soundGaps = Int(ns_audio_get_stats().gaps)
+        stats = next
     }
 
     private func apply(_ kbps: Int) {
@@ -375,18 +402,19 @@ final class StreamSession: Identifiable {
                 try await connection?.setBitrate(kbps)
                 stats.targetKbps = kbps
                 if kbps >= 2_000 { store.change(host.id) { $0.goodKbps[network.kind.rawValue] = kbps } }
-            } catch HostConnection.Problem.http(404) {
-                // This PC's software can't change bitrate during a stream.
-                bitrateIsFixed = true
+            } catch HostConnection.Problem.http(404), HostReply.Problem.refused(code: 403, _) {
+                canChangeBitrate = false
+                controller = QualityController(start: stats.targetKbps, ceiling: controller.ceiling)
             } catch {}
         }
     }
 
     private func offerBetterMode(clearSeconds: Int) {
-        guard store.settings.picksQuality, clearSeconds >= 10 else { return }
+        guard store.settings.picksQuality else { return }
         let best = StreamMode.best(for: controller.target, from: choices)
         // Worth a short interruption only for a clear improvement.
-        let isBetter = best.comfortableKbps > mode.comfortableKbps * 3 / 2
-        betterMode = isBetter ? best : nil
+        let isSharper = clearSeconds >= 10 && best.comfortableKbps > mode.comfortableKbps * 3 / 2
+        let isSmoother = best.comfortableKbps < mode.comfortableKbps / 3
+        betterMode = isSharper || isSmoother ? best : nil
     }
 }
