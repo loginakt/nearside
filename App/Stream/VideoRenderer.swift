@@ -1,4 +1,5 @@
 import AVFoundation
+import os
 import UIKit
 
 /// Takes compressed frames from the connection and hands them to the system's video layer.
@@ -40,6 +41,7 @@ final class VideoRenderer: @unchecked Sendable {
         }
     }
 
+    private static let log = Logger(subsystem: "Nearside", category: "video")
     private let output: AVSampleBufferVideoRenderer
     private var format: Int32 = 0
     private var description: CMVideoFormatDescription?
@@ -147,7 +149,9 @@ final class VideoRenderer: @unchecked Sendable {
         let queued = Double(LiGetMicroseconds() - unit.enqueueTimeUs) / 1000
         lock.withLock {
             counters.received += 1
-            queueMeter.add(captured: Double(unit.presentationTimeUs) / 1_000_000, arrived: arrived)
+            // The first packet, because the rest of a big frame takes longer for reasons other than a queue.
+            let firstPacket = arrived - Double(unit.enqueueTimeUs - unit.receiveTimeUs) / 1_000_000
+            queueMeter.add(captured: Double(unit.presentationTimeUs) / 1_000_000, arrived: firstPacket)
             if let last = lastFrameNumber, unit.frameNumber > last + 1 { counters.lost += Int(unit.frameNumber - last - 1) }
             if let last = lastArrival { counters.longestGapMs = max(counters.longestGapMs, (arrived - last) * 1000) }
             counters.holdMs = evensOutMotion ? clock.hold * 1000 : 0
@@ -163,9 +167,11 @@ final class VideoRenderer: @unchecked Sendable {
     }
 
     /// Returns false when the decoder has to start again from a complete picture.
-    private func show(_ unit: PDECODE_UNIT, at due: Double?) -> Bool {
+    func show(_ unit: PDECODE_UNIT, at due: Double?) -> Bool {
         let isKeyFrame = unit.pointee.frameType == FRAME_TYPE_IDR
         if output.status == .failed || output.requiresFlushToResumeDecoding {
+            let reason = output.error.map { String(describing: $0 as NSError) } ?? "paused by the system"
+            Self.log.error("Decoder restarted: \(reason, privacy: .public)")
             output.flush()
             description = nil
         }
@@ -192,8 +198,12 @@ final class VideoRenderer: @unchecked Sendable {
         if isKeyFrame, !sets.isEmpty, sets != parameterSets || description == nil {
             description = Self.makeDescription(sets, isHEVC: format & VIDEO_FORMAT_MASK_H265 != 0)
             parameterSets = sets
+            Self.log.notice("New picture format, understood: \(self.description != nil, privacy: .public), pieces: \(sets.map(\.count), privacy: .public)")
         }
-        guard let description, let sample = Self.makeSample(picture, description: description, due: due) else { return false }
+        guard let description, let sample = Self.makeSample(picture, description: description, due: due) else {
+            Self.log.error("Frame refused. Complete picture: \(isKeyFrame, privacy: .public)")
+            return false
+        }
         output.enqueue(sample)
         return true
     }

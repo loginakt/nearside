@@ -14,7 +14,6 @@ final class StreamTests: XCTestCase {
 
     override func setUp() async throws {
         try XCTSkipIf(ProcessInfo.processInfo.environment["RIG"] == nil, "Needs the test rig")
-        continueAfterFailure = false
         _ = try await rig("net")
     }
 
@@ -53,10 +52,10 @@ final class StreamTests: XCTestCase {
         _ = try await rig("host?run=1")
         // Restarting the host closes the game, and the app should say so instead of waiting for ever.
         let message = app.staticTexts["ended"]
-        XCTAssertTrue(message.waitForExistence(timeout: 60), "Nothing happened after the host restarted")
+        try require(message.waitForExistence(timeout: 60), "Nothing happened after the host restarted")
         log("host restarted: \"\(message.label)\" after \(before.frames) frames")
         app.buttons["Close"].tap()
-        XCTAssertTrue(app.buttons["game-Desktop"].waitForExistence(timeout: 10))
+        try require(app.buttons["game-Desktop"].waitForExistence(timeout: 10))
     }
 
     /// Starting and leaving over and over finds leaks, races and crashes.
@@ -77,9 +76,9 @@ final class StreamTests: XCTestCase {
                 try await Task.sleep(for: .seconds(3))
                 XCTAssertGreaterThan(try reading().frames, frames ?? 0, "No picture after coming back")
             }
-            openMenu()
+            try openMenu()
             app.buttons["Leave, keep game running"].tap()
-            XCTAssertTrue(app.buttons["game-Desktop"].waitForExistence(timeout: 15))
+            try require(app.buttons["game-Desktop"].waitForExistence(timeout: 15))
         }
         let last = try await rig("usage")
         times.sort()
@@ -109,55 +108,56 @@ final class StreamTests: XCTestCase {
             alert.buttons["Allow"].tap()
             return true
         }
-        XCTAssertTrue(app.staticTexts["Nearside"].waitForExistence(timeout: 20))
+        try require(app.staticTexts["Nearside"].waitForExistence(timeout: 20))
         let saved = app.cells.containing(.staticText, identifier: "127.0.0.1").firstMatch
         if !saved.waitForExistence(timeout: 2) {
             app.buttons["Add PC"].firstMatch.tap()
             let field = app.textFields["address"]
-            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            try require(field.waitForExistence(timeout: 5))
             field.tap()
             field.typeText("127.0.0.1")
             app.buttons["Next"].tap()
             let pin = app.staticTexts["pin"]
-            XCTAssertTrue(pin.waitForExistence(timeout: 30), app.debugDescription)
+            try require(pin.waitForExistence(timeout: 30), app.debugDescription)
             _ = try await rig("pin?pin=\(pin.label)")
         } else {
             saved.tap()
         }
-        XCTAssertTrue(app.buttons["game-Desktop"].waitForExistence(timeout: 20), app.debugDescription)
+        try require(app.buttons["game-Desktop"].waitForExistence(timeout: 20), app.debugDescription)
         keepPicture("games")
     }
 
     private func startStream(showStats: Bool) async throws {
         app.buttons["game-Desktop"].tap()
         let handle = app.buttons["Stream menu"]
-        XCTAssertTrue(handle.waitForExistence(timeout: 10))
+        try require(handle.waitForExistence(timeout: 10))
+        // Let the phone finish turning, or taps land in the wrong place.
+        try await Task.sleep(for: .seconds(4))
         if showStats, !app.staticTexts["stats"].exists {
-            openMenu()
+            try openMenu()
             keepPicture("menu")
             app.buttons["Stats"].tap()
         }
         _ = try await waitForPicture(after: Reading(), timeout: 40)
     }
 
-    private func openMenu() {
+    private func openMenu() throws {
         app.buttons["Stream menu"].tap()
-        XCTAssertTrue(app.buttons["Leave, keep game running"].waitForExistence(timeout: 5))
+        try require(app.buttons["Leave, keep game running"].waitForExistence(timeout: 5))
     }
 
     /// Seconds until new frames arrive.
     private func waitForPicture(after before: Reading, timeout: Double) async throws -> String {
         let start = Date()
         while Date().timeIntervalSince(start) < timeout {
-            if app.staticTexts["ended"].exists { XCTFail(app.staticTexts["ended"].label) }
+            if app.staticTexts["ended"].exists { throw Failure(app.staticTexts["ended"].label) }
             if let now = try? reading(), now.frames > before.frames, now.shown > 0, !app.staticTexts["reconnecting"].exists {
                 return String(format: "%.1f", Date().timeIntervalSince(start))
             }
             try await Task.sleep(for: .milliseconds(200))
         }
         keepPicture("no picture")
-        XCTFail("No picture after \(Int(timeout)) s")
-        return "never"
+        throw Failure("No picture after \(Int(timeout)) s")
     }
 
     private func measure(_ name: String, _ change: String = "net", seconds: Int) async throws {
@@ -181,6 +181,15 @@ final class StreamTests: XCTestCase {
     }
 
     // MARK: Tools
+
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ text: String) { description = text }
+    }
+
+    private func require(_ condition: Bool, _ message: String = "Something expected didn't appear", line: Int = #line) throws {
+        if !condition { throw Failure("\(message), line \(line)") }
+    }
 
     private func reading() throws -> Reading {
         let text = app.staticTexts["stats"].label

@@ -41,5 +41,5 @@ jobs:
           xcrun simctl boot "$device" && xcrun simctl bootstatus "$device" -b > /dev/null
           for scheme in Nearside UITests; do
             xcodebuild -project Nearside.xcodeproj -scheme "$scheme" -destination "id=$device" -derivedDataPath build-sim \
-              test 2>&1 | grep -E "error:|\*\* TEST|failed|^ld|Undefined|RESULT|Executed" | sort -u
+              -collect-test-diagnostics never test 2>&1 | grep -E "error:|\*\* TEST|failed|^ld|Undefined|RESULT|Executed" | sort -u
           done

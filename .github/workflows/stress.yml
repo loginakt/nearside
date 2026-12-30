@@ -66,6 +66,7 @@ jobs:
           for _ in $(seq 60); do curl -s http://127.0.0.1:9900/usage && break; sleep 1; done
           cat rig-output.txt
       - name: Test
+        timeout-minutes: 45
         env:
           TEST_RUNNER_RIG: "1"
           TEST_RUNNER_ROUNDS: ${{ inputs.amount }}
@@ -74,7 +75,8 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild -project Nearside.xcodeproj -scheme UITests -destination "id=$DEVICE" -derivedDataPath build-sim \
-            -resultBundlePath stress.xcresult -only-testing:"UITests/StreamTests/$TEST" test-without-building 2>&1 | tee test-output.txt | grep -E "RESULT|error:|TEST|Executed|ThreadSanitizer|AddressSanitizer"
+            -resultBundlePath stress.xcresult -only-testing:"UITests/StreamTests/$TEST" -collect-test-diagnostics never \
+            test-without-building 2>&1 | tee test-output.txt | grep -E "RESULT|error:|TEST|Executed|ThreadSanitizer|AddressSanitizer"
         shell: bash
       - name: Collect
         if: always()
@@ -82,6 +84,8 @@ jobs:
           mkdir -p out
           xcrun xcresulttool export attachments --path stress.xcresult --output-path out/pictures || true
           cp "$RIG_FOLDER"/*.log "$RIG_FOLDER"/sunshine-output.txt rig-output.txt test-output.txt out/ || true
+          xcrun simctl spawn "$DEVICE" log show --last 60m --style compact --predicate 'subsystem == "Nearside"' > out/app-log.txt 2>&1 || true
+          tail -30 out/app-log.txt || true
           cp ~/Library/Logs/DiagnosticReports/Nearside* out/ 2>/dev/null || true
           screencapture -x out/screen.png || true
           tail -40 "$RIG_FOLDER/sunshine.log" || true
