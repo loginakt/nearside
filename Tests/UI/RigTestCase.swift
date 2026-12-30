@@ -32,18 +32,15 @@ class RigTestCase: XCTestCase {
 
     func log(_ text: String) { print("RESULT \(text)") }
 
-    func keepPicture(_ name: String) {
-        let picture = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        picture.name = name
-        picture.lifetime = .keepAlways
-        add(picture)
+    /// Saves what is on the Mac's screen. The test tool's own screenshots fail when the machine is this busy.
+    func keepPicture(_ name: String) async {
+        _ = try? await rig("picture?name=" + (name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "picture"))
     }
 
     /// Takes whichever app is streaming through every condition, judging it only by the picture it shows.
     func measureFromOutside(_ app: String) async throws {
         try await Task.sleep(for: .seconds(8))
-        keepPicture("\(app) streaming")
-        _ = try await rig("picture?name=\(app)")
+        await keepPicture("\(app) streaming")
         for (name, change, seconds) in [
             ("clean", "net", 20), ("1% loss", "net?loss=0.01", 20), ("5% loss", "net?loss=0.05", 20),
             ("100 ms round trip", "net?delay=100", 20), ("5 Mbps", "net?kbps=5000&delay=30", 40),
@@ -51,10 +48,11 @@ class RigTestCase: XCTestCase {
         ] {
             _ = try await rig(change)
             log("\(app), \(name): \(try await rig("watch?seconds=\(seconds)"))")
+            await keepPicture("\(app) \(name)")
         }
         for (seconds, watch) in [(2, 25), (6, 35), (20, 60)] {
             log("\(app), no connection for \(seconds) s: \(try await rig("outage?seconds=\(seconds)&watch=\(watch)"))")
-            _ = try await rig("picture?name=\(app)-after-\(seconds)")
+            await keepPicture("\(app) after \(seconds)")
         }
         log("\(app), memory MB and CPU %: \(try await rig("usage"))")
     }

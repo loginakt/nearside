@@ -22,16 +22,19 @@ final class VideoTests: XCTestCase {
         XCTAssertEqual(renderer.setup(format: format), 0)
         var accepted = 0
         for frame in frames {
-            if frame.withUnit({ renderer.show($0, at: nil) }) { accepted += 1 }
+            let now = CACurrentMediaTime()
+            if frame.withUnit({ renderer.decode($0, captured: now, arrived: now) }) { accepted += 1 }
             try await Task.sleep(for: .milliseconds(16))
         }
+        try await Task.sleep(for: .milliseconds(500))
         let output = renderer.layer.sampleBufferRenderer
+        let counters = renderer.takeCounters()
         XCTAssertNotEqual(output.status, .failed, String(describing: output.error))
         XCTAssertEqual(accepted, frames.count, "Frames were refused: \(String(describing: output.error))")
 
         let shown = try XCTUnwrap(output.displayedPixelBuffer(), "Nothing on the screen")
         XCTAssertEqual(CVPixelBufferGetWidth(shown), 640)
-        print("RESULT video \(format == VIDEO_FORMAT_H264 ? "H.264" : "HEVC"): \(accepted) of \(frames.count) frames accepted, and the picture is on the screen")
+        print("RESULT video \(format == VIDEO_FORMAT_H264 ? "H.264" : "HEVC"): \(accepted) of \(frames.count) frames accepted, \(String(format: "%.1f", counters.decodeMs)) ms to decode one, skipped ahead \(counters.skips) times, and the picture is on the screen")
     }
 
     /// Damaged video must never crash the app, and must lead to a request for a fresh picture or be ignored.
@@ -48,7 +51,8 @@ final class VideoTests: XCTestCase {
                         frame.pieces[piece].data[i] = .random(in: 0...255, using: &random)
                     }
                 }
-                _ = frame.withUnit { renderer.show($0, at: nil) }
+                let now = CACurrentMediaTime()
+                _ = frame.withUnit { renderer.decode($0, captured: now, arrived: now) }
             }
         }
     }

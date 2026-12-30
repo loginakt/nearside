@@ -63,6 +63,18 @@ final class StreamTests: RigTestCase {
         try await measureFromOutside("Nearside")
     }
 
+    /// The picture size and bitrate that VoidLink and Moonlight start with, and nothing automatic.
+    func testFromOutsideAt720p() async throws {
+        app.launch()
+        try require(app.staticTexts["Nearside"].waitForExistence(timeout: 20))
+        app.terminate()
+        _ = try await rig("settings?width=1280&height=720&fps=60&mbps=10")
+        app.launch()
+        try await pair()
+        try await startStream(showStats: false)
+        try await measureFromOutside("Nearside at 720p")
+    }
+
     /// Starting and leaving over and over finds leaks, races and crashes.
     func testStartAndLeave() async throws {
         app.launch()
@@ -120,7 +132,7 @@ final class StreamTests: RigTestCase {
         try require(pin.waitForExistence(timeout: 30), app.debugDescription)
         _ = try await rig("pin?pin=\(pin.label)")
         try require(app.buttons["game-Desktop"].waitForExistence(timeout: 20), app.debugDescription)
-        keepPicture("games")
+        await keepPicture("games")
     }
 
     private func add(_ address: String) throws {
@@ -149,7 +161,7 @@ final class StreamTests: RigTestCase {
         try await Task.sleep(for: .seconds(4))
         if showStats, !app.staticTexts["stats"].exists {
             try openMenu()
-            keepPicture("menu")
+            await keepPicture("menu")
             app.buttons["Stats"].tap()
         }
         guard showStats else { return try await Task.sleep(for: .seconds(8)) }
@@ -171,7 +183,7 @@ final class StreamTests: RigTestCase {
             }
             try await Task.sleep(for: .milliseconds(200))
         }
-        keepPicture("no picture")
+        await keepPicture("no picture")
         throw Failure("No picture after \(Int(timeout)) s")
     }
 
@@ -184,7 +196,7 @@ final class StreamTests: RigTestCase {
             if let now = try? reading() { readings.append(now) }
         }
         let usage = try await rig("usage")
-        keepPicture(name)
+        await keepPicture(name)
         let last = readings[readings.count - 1]
         let settled = readings.suffix(readings.count / 2)
         let frames = last.frames - before.frames, lost = last.lost - before.lost
@@ -192,6 +204,7 @@ final class StreamTests: RigTestCase {
                    name, last.mode, frames, 100 * Double(lost) / Double(max(frames + lost, 1)), last.target, last.roundTrip,
                    last.queue, readings.map(\.worstQueue).max()!, settled.map(\.gap).max() ?? 0, last.soundGaps - before.soundGaps,
                    last.reconnects - before.reconnects, usage))
+        log("\(name), all of it: " + app.staticTexts["stats"].label)
         XCTAssertGreaterThan(frames, 0, name)
     }
 

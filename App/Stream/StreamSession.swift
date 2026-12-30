@@ -26,6 +26,8 @@ final class StreamSession: Identifiable {
         var networkQueueMs = 0.0
         var holdMs = 0.0
         var longestGapMs = 0.0
+        var decodeMs = 0.0
+        var skips = 0
         var totalLost = 0
         var totalFrames = 0
         var soundGaps = 0
@@ -51,7 +53,7 @@ final class StreamSession: Identifiable {
     private var host: SavedHost
     private let store: HostStore
     private let network: NetworkWatcher
-    private let choices: [StreamMode]
+    private var choices: [StreamMode]
     private let gamepads = Gamepads()
     private let sound = SoundOutput()
     private let reconnect = ReconnectPolicy()
@@ -69,6 +71,7 @@ final class StreamSession: Identifiable {
     /// False once the PC's software turns out not to support changing the bitrate during a stream.
     private var canChangeBitrate = true
     private var ticksInTrouble = 0
+    private var lastSkips: [Double] = []
     /// What the stream ran at before the connection got worse, on a PC that can't change the bitrate during a stream.
     private var earlierKbps: Int?
     private var lastClimb = -Double.infinity
@@ -390,6 +393,7 @@ final class StreamSession: Identifiable {
                 // Not the last value, which may be from walking out of range.
                 if clearSeconds % 10 == 9, self.store.settings.picksQuality { self.rememberQuality() }
                 if tick % (60 * Self.ticksPerSecond) == 0 { gamepads.sendBatteries() }
+                if second.skips > 0, self.lightenLoad() { return }
                 self.offerBetterMode(clearSeconds: clearSeconds)
                 (second, bytes) = (VideoRenderer.Counters(), 0)
             }
@@ -446,6 +450,8 @@ final class StreamSession: Identifiable {
         next.networkQueueMs = counters.networkQueueMs
         next.holdMs = counters.holdMs
         next.longestGapMs = counters.longestGapMs
+        next.decodeMs = counters.decodeMs
+        next.skips += counters.skips
         next.totalLost += counters.lost
         next.totalFrames += counters.received
         next.soundGaps = Int(ns_audio_get_stats().gaps)
@@ -482,6 +488,19 @@ final class StreamSession: Identifiable {
         let kbps = controller.target
         guard kbps >= 2_000, store.host(host.id)?.goodKbps[controllerNetwork.rawValue] != kbps else { return }
         store.change(host.id) { $0.goodKbps[controllerNetwork.rawValue] = kbps }
+    }
+
+    /// A phone that keeps falling behind, usually because it is hot, needs fewer pixels whatever the connection can carry.
+    private func lightenLoad() -> Bool {
+        lastSkips = lastSkips.filter { now - $0 < 20 } + [now]
+        let pixels = mode.width * mode.height * mode.fps
+        let lighter = choices.filter { $0.width * $0.height * $0.fps * 5 <= pixels * 4 }
+        guard store.settings.picksQuality, lastSkips.count >= 3, !lighter.isEmpty else { return false }
+        note("this phone can't keep up with \(mode.description)")
+        lastSkips = []
+        choices = lighter
+        rejoin(in: StreamMode.best(for: controller.target, from: choices))
+        return true
     }
 
     /// Set when the connection carries far less than the current picture needs.

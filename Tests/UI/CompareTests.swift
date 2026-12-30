@@ -55,7 +55,7 @@ final class CompareTests: RigTestCase {
             let texts = app.staticTexts.allElementsBoundByIndex.map(\.label) + app.textViews.allElementsBoundByIndex.map { "\($0.value ?? "")" }
             for text in texts {
                 if let range = text.range(of: #"(?<!\d)\d{4}(?!\d)"#, options: .regularExpression) {
-                    keepPicture("PIN")
+                    await keepPicture("PIN")
                     _ = try await rig("pin?pin=\(text[range])")
                     return
                 }
@@ -71,13 +71,16 @@ final class CompareTests: RigTestCase {
             try await Task.sleep(for: .seconds(2))
             for name in ["OK", "Got it!"] where app.buttons[name].exists && app.buttons[name].isHittable { app.buttons[name].tap() }
             if named.exists, named.isHittable {
-                keepPicture("games")
+                await keepPicture("games")
                 named.tap()
                 try await Task.sleep(for: .seconds(12))
-                keepPicture("after opening")
+                await keepPicture("after opening")
                 print("SCREEN after opening\n\(app.debugDescription)")
                 return
             }
+            // VoidLink returns to its list of PCs after pairing.
+            let list = app.buttons["Applications"].firstMatch
+            if list.exists, list.isHittable { list.tap() }
         }
         print("SCREEN without games\n\(app.debugDescription)")
         throw Failure("Couldn't find \(title)")

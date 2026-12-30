@@ -101,6 +101,20 @@ def app_usage():
     return "0 0"
 
 
+def write_settings(width, height, fps, mbps):
+    """Gives the app fixed quality, as if someone had chosen it in its settings."""
+    data = subprocess.run(["xcrun", "simctl", "get_app_container", "booted", "app.nearside.client", "data"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    folder = os.path.join(data, "Library", "Application Support")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "nearside.json"), "w") as file:
+        json.dump({"hosts": [], "settings": {
+            "maxMbps": 80, "maxMbpsOnMobile": 30, "picksQuality": False, "manualMbps": mbps,
+            "manualMode": {"width": width, "height": height, "fps": fps}, "evensOutMotion": True, "hdr": False,
+            "playSoundOnPC": False, "showsStats": False}}, file)
+    return "written"
+
+
 def watch(seconds):
     done = subprocess.run([TIMECODE, "watch", str(seconds)], capture_output=True, text=True, timeout=seconds + 60)
     return done.stdout.strip() or done.stderr.strip()[-500:]
@@ -134,6 +148,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply = watch(int(options["seconds"]))
             elif url.path == "/outage":
                 reply = outage(float(options["seconds"]), int(options["watch"]))
+            elif url.path == "/settings":
+                reply = write_settings(*(int(options[name]) for name in ("width", "height", "fps", "mbps")))
             elif url.path == "/usage":
                 reply = app_usage()
             elif url.path == "/picture":

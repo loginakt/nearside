@@ -165,6 +165,7 @@ private struct StatsView: View {
             Text("Using \(mbps(stats.receivedKbps)) of \(mbps(stats.targetKbps)) Mbps")
             Text("Network \(stats.roundTripMs.map(String.init) ?? "–") ms with \(ms(stats.networkQueueMs)) ms of queue, PC \(ms(stats.hostMs)) ms, hold \(ms(stats.holdMs)) ms")
             Text("Queue \(ms(stats.queueMs)) ms, worst \(ms(stats.worstQueueMs)) ms, longest gap \(ms(stats.longestGapMs)) ms")
+            Text("Decoding \(ms(stats.decodeMs)) ms, skipped ahead \(stats.skips)×")
             Text("Lost \(stats.totalLost) of \(stats.totalFrames + stats.totalLost) frames, sound gaps \(stats.soundGaps)")
             Text("Started in \(stats.startMs) ms, reconnected \(stats.reconnects)×, last took \(stats.lastRecoveryMs) ms")
         }

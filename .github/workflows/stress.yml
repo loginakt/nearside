@@ -7,7 +7,7 @@ on:
         description: Which test to run
         type: choice
         default: StreamTests/testConditions
-        options: [StreamTests/testConditions, StreamTests/testStartAndLeave, StreamTests/testLongStream, StreamTests/testFromOutside, CompareTests/testVoidLink, CompareTests/testMoonlight]
+        options: [StreamTests/testConditions, StreamTests/testStartAndLeave, StreamTests/testLongStream, StreamTests/testFromOutside, StreamTests/testFromOutsideAt720p, CompareTests/testVoidLink, CompareTests/testMoonlight]
       other:
         description: Another app to build for a comparison
         type: choice
@@ -74,7 +74,7 @@ jobs:
           set -o pipefail
           case "${{ inputs.other }}" in
             voidlink) repository=The-Fried-Fish/VoidLink-previously-moonlight-zwm; version=db856af65135586110b374e85c60fe37271f49a8; name=VoidLink ;;
-            moonlight) repository=moonlight-stream/moonlight-ios; version=adb8372cd374f923b32e4070fb4476aedcc2618a; name=Moonlight ;;
+            moonlight) repository=moonlight-stream/moonlight-ios; version=1abf7870d3c48794ecb7765f6297cb8b0c1b2c6f; name=Moonlight ;;  # The last that builds with this Xcode.
           esac
           git clone -q --no-checkout "https://github.com/$repository.git" other
           cd other
