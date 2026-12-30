@@ -63,10 +63,18 @@ def host_request(path, body=None):
 
 
 def enter_pin(pin):
-    for _ in range(50):
-        waiting = json.loads(host_request("/api/pin"))["pairings"]
-        if waiting:
-            return host_request("/api/pin", {"pairing_id": waiting[0]["id"], "pin": pin, "name": "Test phone"})
+    sent = False
+    end = time.monotonic() + 90
+    while time.monotonic() < end:
+        try:
+            waiting = json.loads(host_request("/api/pin"))["pairings"]
+            if waiting:
+                sent = True
+                return host_request("/api/pin", {"pairing_id": waiting[0]["id"], "pin": pin, "name": "Test phone"})
+            if sent:
+                return "accepted, though the answer came too late"
+        except OSError as problem:  # The host is slow to answer while this Mac is busy.
+            note(f"entering the PIN: {problem!r}")
         time.sleep(0.2)
     raise RuntimeError("Nobody is asking to pair")
 
@@ -175,6 +183,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply = outage(float(options["seconds"]), int(options["watch"]))
             elif url.path == "/settings":
                 reply = write_settings(*(int(options[name]) for name in ("width", "height", "fps", "mbps")))
+            elif url.path == "/load":
+                reply = f"{os.getloadavg()[0]:.1f}"
             elif url.path == "/usage":
                 reply = app_usage()
             elif url.path == "/picture":

@@ -72,6 +72,7 @@ final class StreamSession: Identifiable {
     private var canChangeBitrate = true
     private var ticksInTrouble = 0
     private var lastSkips: [Double] = []
+    private var lastSoundGaps = 0
     /// What the stream ran at before the connection got worse, on a PC that can't change the bitrate during a stream.
     private var earlierKbps: Int?
     private var lastClimb = -Double.infinity
@@ -436,7 +437,10 @@ final class StreamSession: Identifiable {
             // Rejoining is the only way down, so be sure first.
             ticksInTrouble = sample.isStruggling ? ticksInTrouble + 1 : max(0, ticksInTrouble - 1)
             let before = controller.target
-            if ticksInTrouble >= 3 * Self.ticksPerSecond, let target = controller.update(sample, now: now) {
+            // Rejoining empties the queue, so there is no need to go extra low for that.
+            var emptied = sample
+            emptied.queuedMs = min(sample.queuedMs, 50)
+            if ticksInTrouble >= 3 * Self.ticksPerSecond, let target = controller.update(emptied, now: now) {
                 ticksInTrouble = 0
                 // Going back up brought the trouble back, so aim for something in between next time.
                 earlierKbps = now - lastClimb < 60 ? (before + target) / 2 : before
@@ -462,7 +466,10 @@ final class StreamSession: Identifiable {
         next.skips += counters.skips
         next.totalLost += counters.lost
         next.totalFrames += counters.received
-        next.soundGaps = Int(ns_audio_get_stats().gaps)
+        // Counts from zero again after every reconnect.
+        let gaps = Int(ns_audio_get_stats().gaps)
+        next.soundGaps += gaps >= lastSoundGaps ? gaps - lastSoundGaps : gaps
+        lastSoundGaps = gaps
         stats = next
     }
 
